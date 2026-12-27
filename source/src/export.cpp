@@ -15,6 +15,8 @@ void toEuler(const Mat4& m, double r[3]) {
     } else { r[0] = atan2(-m.m[1][2], m.m[1][1]); r[1] = sy > 0 ? M_PI / 2 : -M_PI / 2; r[2] = 0; }
 }
 
+bool formatHasAnimation(const std::string& f) { return f == "fbx" || f == "gltf" || f == "glb" || f == "dae" || f == "smd"; }
+
 static std::string unique(std::set<std::string>& used, std::string n) {
     std::string base = n;
     for (int i = 1; !used.insert(n).second; i++) n = base + strf("_%d", i);
@@ -44,7 +46,7 @@ Scene buildScene(Archive& a, const Model& m, const ExportOptions& o) {
         e.specular = tex(mt.role("specularMap"));
         e.light = tex(mt.role("lightMap"));
         e.bright = tex(mt.role("brightMap"));
-        if (e.diffuse >= 0) e.alpha = s.tex[e.diffuse].im.alpha;
+        if (e.diffuse >= 0) e.alpha = s.tex[e.diffuse].im.clear && !mt.renderState ? 0 : s.tex[e.diffuse].im.alpha;
         auto p = mt.params.find("specular");
         if (p != mt.params.end() && !p->second.empty()) e.specPower = std::min(500.f, std::max(1.f, p->second[0]));
         if (p != mt.params.end() && p->second.size() > 1) e.specStrength = std::max(0.f, p->second[1]);
@@ -92,7 +94,7 @@ Scene buildScene(Archive& a, const Model& m, const ExportOptions& o) {
         }
         if (!s.bones.empty()) {
             e.skin = g.skin;
-            if (e.skin.size() != n) e.skin.assign(n, Geometry::Skin{ { 0, 0, 0, 0 }, { 1, 0, 0, 0 } });
+            if (e.skin.size() != n || mi.bone >= 0) e.skin.assign(n, Geometry::Skin{ { u16(std::max(0, mi.bone)), 0, 0, 0 }, { 1, 0, 0, 0 } });
             for (auto& k : e.skin) {
                 for (int i = 0; i < 4; i++) for (int j = i + 1; j < 4; j++) {
                     if (k.w[j] > 0 && k.j[i] == k.j[j]) { k.w[i] += k.w[j]; k.w[j] = 0; k.j[j] = 0; }
@@ -201,10 +203,17 @@ std::string exportModel(Archive& a, const Model& m, const std::string& fmt, cons
     Scene s = buildScene(a, m, o);
     makeDirs(dir);
     std::string path = dir + "/" + name + "." + f->ext;
-    if (fmt == "gltf" || fmt == "glb") exportGLTF(s, path, fmt == "glb");
-    else if (fmt == "dae") exportDAE(s, path);
-    else if (fmt == "fbx") exportFBX(s, path);
-    else if (fmt == "smd") exportSMD(s, path);
+    std::vector<EAnim> anims;
+    if (formatHasAnimation(fmt)) anims = buildAnims(a, m, o, fmt == "smd");
+    if (fmt == "gltf" || fmt == "glb") exportGLTF(s, anims, path, fmt == "glb");
+    else if (fmt == "dae") {                                // one animation per file is all that most programs read
+        const bool one = o.clips == 1 && anims.size() == 1;
+        exportDAE(s, one ? &anims[0] : nullptr, path, "textures/");
+        if (!one && !anims.empty()) makeDirs(dir + "/animations");
+        if (!one) for (auto& e : anims) exportDAE(s, &e, dir + "/animations/" + e.name + ".dae", "../textures/");
+    }
+    else if (fmt == "fbx") exportFBX(s, anims, path);
+    else if (fmt == "smd") exportSMD(s, anims, path);
     else if (fmt == "pmx") exportPMX(s, path);
     else { if (o.shaders) applyGameShaders(a, m, s, dir + "/shaders"); exportBRRES(a, s, path); }
     if (fmt != "glb" && fmt != "brres") saveTextures(s, dir + "/textures", fmt == "smd");

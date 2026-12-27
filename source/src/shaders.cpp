@@ -65,6 +65,7 @@ std::vector<SkeletonIssue> checkSkeleton(const Model& m, std::vector<int>* verts
     int roots = 0;
     for (int i = 0; i < n; i++) {
         const Bone& b = m.bones[i];
+        if (b.repaired) r.push_back({ 1, i, b.name + " is broken in the game file (uninitialised memory); placed between its children" });
         if (b.parent < 0) { if (roots++) r.push_back({ 1, i, b.name + " is an extra root bone" }); }
         else if (b.parent >= i) r.push_back({ 2, i, b.name + " comes before its parent" });
         bool finite = true; double worst = 0;
@@ -80,10 +81,11 @@ std::vector<SkeletonIssue> checkSkeleton(const Model& m, std::vector<int>* verts
             if (worst > 0.01) r.push_back({ 1, i, b.name + strf(" is scaled or sheared (%.1f%% off)", worst * 100) });
             if (b.world.det3() < 0) r.push_back({ 2, i, b.name + " is mirrored" });
         }
-        if (b.parent >= 0 && b.parent < n) { V3 d = at(i) - at(b.parent); if (dot(d, d) < 1e-12f) r.push_back({ 0, i, b.name + " sits exactly on its parent" }); }
+        if (b.parent >= 0 && b.parent < n && !m.nodeTree) { V3 d = at(i) - at(b.parent); if (dot(d, d) < 1e-12f) r.push_back({ 0, i, b.name + " sits exactly on its parent" }); }
     }
     int range = 0, sum = 0, loose = 0; float off = 0;
     for (auto& me : m.meshes) {
+        if (me.bone >= 0 && me.bone < n) { use[me.bone] += int(me.geo->pos.size()); continue; }
         if (me.geo->skin.empty()) { loose++; continue; }
         for (auto& s : me.geo->skin) {
             float t = 0; bool bad = false;

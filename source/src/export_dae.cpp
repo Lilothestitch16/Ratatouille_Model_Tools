@@ -5,13 +5,13 @@ static std::string mtx(const Mat4& m) {
     for (int i = 0; i < 16; i++) r += strf("%s%.9g", i ? " " : "", m.m[i / 4][i % 4]);
     return r;
 }
-void exportDAE(const Scene& s, const std::string& path) {
+void exportDAE(const Scene& s, const EAnim* A, const std::string& path, const std::string& texDir) {
     std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n"
         "<asset><contributor><authoring_tool>Ratatouille Model Viewer</authoring_tool></contributor><created>2007-01-01T00:00:00Z</created>"
         "<modified>2007-01-01T00:00:00Z</modified><unit name=\"meter\" meter=\"1\"/><up_axis>Y_UP</up_axis></asset>\n";
     if (!s.tex.empty()) {
         x += "<library_images>\n";
-        for (auto& t : s.tex) x += strf("<image id=\"img_%s\" name=\"%s\"><init_from>textures/%s.png</init_from></image>\n", t.file.c_str(), t.file.c_str(), t.file.c_str());
+        for (auto& t : s.tex) x += strf("<image id=\"img_%s\" name=\"%s\"><init_from>%s%s.png</init_from></image>\n", t.file.c_str(), t.file.c_str(), texDir.c_str(), t.file.c_str());
         x += "</library_images>\n";
     }
     std::string eff = "<library_effects>\n", mat = "<library_materials>\n";
@@ -86,6 +86,28 @@ void exportDAE(const Scene& s, const std::string& path) {
     }
     x += "</library_geometries>\n";
     if (!ctl.empty()) x += "<library_controllers>\n" + ctl + "</library_controllers>\n";
+    if (A) {
+        x += "<library_animations>\n";
+        for (int b = 0; b < A->bones; b++) {
+            const char* n = s.bones[b].name.c_str();
+            const bool still = A->still(b, 0) && A->still(b, 1) && A->still(b, 2);
+            std::vector<int> fr;
+            if (still) { fr.push_back(0); if (A->frames > 1) fr.push_back(A->frames - 1); } else for (int f = 0; f < A->frames; f++) fr.push_back(f);
+            const size_t c = fr.size();
+            x += strf("<animation id=\"anim_%s\" name=\"%s\"><source id=\"anim_%s_in\"><float_array id=\"anim_%s_ia\" count=\"%zu\">", n, n, n, n, c);
+            for (int f : fr) x += strf("%.7g ", f / A->fps);
+            x += strf("</float_array><technique_common><accessor source=\"#anim_%s_ia\" count=\"%zu\" stride=\"1\"><param name=\"TIME\" type=\"float\"/></accessor></technique_common></source>\n"
+                      "<source id=\"anim_%s_out\"><float_array id=\"anim_%s_oa\" count=\"%zu\">", n, c, n, n, c * 16);
+            for (int f : fr) x += mtx(A->at(f, b).matrix()) + " ";
+            x += strf("</float_array><technique_common><accessor source=\"#anim_%s_oa\" count=\"%zu\" stride=\"16\"><param name=\"TRANSFORM\" type=\"float4x4\"/></accessor></technique_common></source>\n"
+                      "<source id=\"anim_%s_mode\"><Name_array id=\"anim_%s_ma\" count=\"%zu\">", n, c, n, n, c);
+            for (size_t i = 0; i < c; i++) x += "LINEAR ";
+            x += strf("</Name_array><technique_common><accessor source=\"#anim_%s_ma\" count=\"%zu\" stride=\"1\"><param name=\"INTERPOLATION\" type=\"name\"/></accessor></technique_common></source>\n"
+                      "<sampler id=\"anim_%s_s\"><input semantic=\"INPUT\" source=\"#anim_%s_in\"/><input semantic=\"OUTPUT\" source=\"#anim_%s_out\"/><input semantic=\"INTERPOLATION\" source=\"#anim_%s_mode\"/></sampler>"
+                      "<channel source=\"#anim_%s_s\" target=\"%s/transform\"/></animation>\n", n, c, n, n, n, n, n, n);
+        }
+        x += "</library_animations>\n";
+    }
     x += strf("<library_visual_scenes><visual_scene id=\"scene\" name=\"%s\">\n", s.name.c_str());
     std::function<void(int)> bone = [&](int i) {
         const char* n = s.bones[i].name.c_str();

@@ -1,6 +1,6 @@
 #include "export.h"
 
-void exportGLTF(const Scene& s, const std::string& path, bool glb) {
+void exportGLTF(const Scene& s, const std::vector<EAnim>& anims, const std::string& path, bool glb) {
     Out bin;
     std::string views, accs, meshes, nodes, mats, texs, imgs, skins, sceneNodes;
     int nv = 0, na = 0, nn = 0;
@@ -21,9 +21,12 @@ void exportGLTF(const Scene& s, const std::string& path, bool glb) {
     }
     for (size_t i = 0; i < s.bones.size(); i++, nn++) {
         Mat4 l = s.local(int(i));
-        std::string m;
-        for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) m += strf("%s%.9g", m.empty() ? "" : ",", l.m[r][c]);
-        add(nodes, strf("{\"name\":\"%s\",\"matrix\":[%s]%s}", s.bones[i].name.c_str(), m.c_str(), kids[i].empty() ? "" : (",\"children\":[" + kids[i] + "]").c_str()));
+        double e[3];
+        toEuler(l, e);                                      // animated nodes may not use a matrix
+        const double cx = cos(e[0] / 2), sx = sin(e[0] / 2), cy = cos(e[1] / 2), sy = sin(e[1] / 2), cz = cos(e[2] / 2), sz = sin(e[2] / 2);
+        std::string m = strf("\"translation\":[%.9g,%.9g,%.9g],\"rotation\":[%.9g,%.9g,%.9g,%.9g]", l.m[0][3], l.m[1][3], l.m[2][3],
+            sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz);
+        add(nodes, strf("{\"name\":\"%s\",%s%s}", s.bones[i].name.c_str(), m.c_str(), kids[i].empty() ? "" : (",\"children\":[" + kids[i] + "]").c_str()));
     }
     if (!s.bones.empty()) {
         size_t at = bin.pos();
@@ -82,6 +85,34 @@ void exportGLTF(const Scene& s, const std::string& path, bool glb) {
         add(nodes, strf("{\"name\":\"%s\",\"mesh\":%d%s}", e.name.c_str(), mi++, e.skin.empty() ? "" : ",\"skin\":0"));
         sceneNodes += strf("%s%d", sceneNodes.empty() ? "" : ",", nn++);
     }
+    std::string anim;
+    for (auto& A : anims) {
+        std::string samp, chan;
+        int ns = 0, time[2] = { -1, -1 };                   // accessors: every frame, only the first
+        auto times = [&](bool still) {
+            int& t = time[still];
+            if (t < 0) {
+                const int n = still ? 1 : A.frames;
+                size_t at = bin.pos();
+                for (int f = 0; f < n; f++) bin.f32(f / A.fps);
+                t = acc(view(at, 0), 5126, n, "SCALAR", strf(",\"min\":[0],\"max\":[%.9g]", (n - 1) / A.fps));
+            }
+            return t;
+        };
+        times(false);                                       // keeps the length even if nothing moves
+        for (int b = 0; b < A.bones; b++) for (int k = 0; k < 3; k++) {
+            const bool still = b || k ? A.still(b, k) : false;
+            const AnimKey& f0 = A.at(0, b);
+            if (k == 2 && still && fabs(f0.s[0] - 1) + fabs(f0.s[1] - 1) + fabs(f0.s[2] - 1) < 1e-6) continue;
+            const int n = still ? 1 : A.frames;
+            size_t at = bin.pos();
+            for (int f = 0; f < n; f++) { const AnimKey& e = A.at(f, b); const double* v = k == 0 ? e.t : k == 1 ? e.q : e.s; for (int i = 0; i < (k == 1 ? 4 : 3); i++) bin.f32(v[i]); }
+            const int in = times(still), out = acc(view(at, 0), 5126, n, k == 1 ? "VEC4" : "VEC3");
+            add(samp, strf("{\"input\":%d,\"output\":%d,\"interpolation\":\"LINEAR\"}", in, out));
+            add(chan, strf("{\"sampler\":%d,\"target\":{\"node\":%d,\"path\":\"%s\"}}", ns++, b, k == 0 ? "translation" : k == 1 ? "rotation" : "scale"));
+        }
+        add(anim, "{\"name\":\"" + A.name + "\",\"samplers\":[" + samp + "],\"channels\":[" + chan + "]}");
+    }
     bool specular = false;
     for (auto& m : s.mats) {
         std::string p = "\"metallicFactor\":0,\"roughnessFactor\":0.7", x;
@@ -109,6 +140,7 @@ void exportGLTF(const Scene& s, const std::string& path, bool glb) {
     if (specular) j += "\"extensionsUsed\":[\"KHR_materials_specular\"],\n";
     if (!s.tex.empty()) j += "\"textures\":[" + texs + "],\n\"images\":[" + imgs + "],\n\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],\n";
     if (!skins.empty()) j += "\"skins\":[" + skins + "],\n";
+    if (!anim.empty()) j += "\"animations\":[" + anim + "],\n";
     j += "\"accessors\":[" + accs + "],\n\"bufferViews\":[" + views + "],\n\"buffers\":[{\"byteLength\":" + std::to_string(bin.pos()) +
         (glb ? "" : ",\"uri\":\"" + base + ".bin\"") + "}]}";
     if (!glb) {

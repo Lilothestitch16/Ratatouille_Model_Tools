@@ -5,8 +5,8 @@
 int runCli(const std::vector<std::string>& a) {
     auto usage = [] {
         printf("Usage:\n  RatatouilleViewer --list <file.ho>\n  RatatouilleViewer --export <format> <file.ho> <out folder> [--model <name>] [--level]\n"
-               "                    [--scale n] [--no-textures] [--no-skeleton] [--vertex-colors] [--no-shaders]\n  RatatouilleViewer --textures <file.ho> <out folder>\n"
-               "  RatatouilleViewer --shaders <file.ho> <out folder> [--model <name>]\n  RatatouilleViewer --check-skeleton <file.ho>\nFormats:");
+               "                    [--scale n] [--no-textures] [--no-skeleton] [--vertex-colors] [--no-shaders]\n                    [--clip <animation name>|all] [--root-motion]   (fbx, gltf, glb, dae, smd)\n  RatatouilleViewer --textures <file.ho> <out folder>\n"
+               "  RatatouilleViewer --shaders <file.ho> <out folder> [--model <name>]\n  RatatouilleViewer --check-skeleton <file.ho>\n  RatatouilleViewer --bones <file.ho> [--model <name>]\n  RatatouilleViewer --animations <file.ho> [--model <name>]\nFormats:");
         for (int i = 0; i < EXPORT_FORMAT_COUNT; i++) printf(" %s", EXPORT_FORMATS[i].key);
         printf("\nWithout --model every model is exported.  --model matches the exact name, or part of it with a trailing *.\n");
         return 2;
@@ -55,6 +55,32 @@ int runCli(const std::vector<std::string>& a) {
             printf("%d materials, %d failed\n", ok, bad);
             return bad ? 1 : 0;
         }
+        if (a.size() >= 2 && a[0] == "--bones") {   // tab-separated list
+            Archive ar(a[1]);
+            std::string want = a.size() >= 4 && a[2] == "--model" ? a[3] : "";
+            printf("model\tindex\tbone\tparent\tx\ty\tz\tvertices\n");
+            for (auto* m : ar.byType(T_MODEL)) {
+                if (!want.empty() && m->name != want) continue;
+                Model x = ar.loadModel(m->id);
+                std::vector<int> use;
+                checkSkeleton(x, &use);
+                for (size_t i = 0; i < x.bones.size(); i++) { auto& b = x.bones[i];
+                    printf("%s\t%d\t%s\t%s\t%.4f\t%.4f\t%.4f\t%d\n", m->name.c_str(), int(i), b.name.c_str(), b.parent < 0 ? "" : x.bones[b.parent].name.c_str(), b.world.m[0][3], b.world.m[1][3], b.world.m[2][3], use[i]); }
+            }
+            return 0;
+        }
+        if (a.size() >= 2 && a[0] == "--animations") {      // tab-separated list
+            Archive ar(a[1]);
+            std::string want = a.size() >= 4 && a[2] == "--model" ? a[3] : "";
+            printf("model\tclip\tframes\ttracks\tfit\n");
+            for (auto* m : ar.byType(T_MODEL)) {
+                if (!want.empty() && m->name != want) continue;
+                Model x = ar.loadModel(m->id);
+                for (auto& c : ar.clipsFor(x)) if (c.fit) printf("%s\t%s\t%g\t%d\t%s\n", m->name.c_str(), c.name.c_str(), c.frames, c.tracks, c.fit == 2 ? "linked" : "matched");
+            }
+            if (want.empty()) for (auto* q : ar.byType(T_CINEMATIC)) { Cinematic c = ar.loadCinematic(q->id); printf("(cinematic)\t%s\t%g\t%d\t%d shots\n", c.name.c_str(), c.length * c.fps, int(c.actors.size()), int(c.shots.size())); }
+            return 0;
+        }
         if (a.size() >= 2 && a[0] == "--check-skeleton") {
             Archive ar(a[1]);
             int errors = 0;
@@ -77,6 +103,8 @@ int runCli(const std::vector<std::string>& a) {
             for (size_t i = 4; i < a.size(); i++) {
                 if (a[i] == "--model" && i + 1 < a.size()) want = a[++i];
                 else if (a[i] == "--scale" && i + 1 < a.size()) o.scale = float(atof(a[++i].c_str()));
+                else if (a[i] == "--clip" && i + 1 < a.size()) { o.clipName = a[++i]; o.clips = o.clipName == "all" ? 2 : 1; }
+                else if (a[i] == "--root-motion") o.rootMotion = true;
                 else if (a[i] == "--level") level = true;
                 else if (a[i] == "--no-textures") o.textures = false;
                 else if (a[i] == "--no-skeleton") o.skeleton = false;

@@ -49,7 +49,39 @@ Vertex declaration: u8 elements, u8 streams, elements x {stream, offset, usage, 
 **Fur characters** have a pre-skinning buffer (another stream has id 0). Sections {u16 vertices, u8 influences, u8} hold blocks of 4 vertices: 4 x {float3 position, u32 w}, [4 normals if more than 1 influence], [4 tangents if the id-0 stream's stride is 8], 4 indices. With one influence w is the normal and the index is joint x 48; otherwise w is 4 weight bytes and the index 4 joint bytes, low byte first. Normals and tangents are 10:10:10.
 
 ## Skeleton
-+4 u16 joints; +0x10 u32 parent table (u8, FF = root); +0x18 u32 inverse bind matrices (3x4 row-major).
+| At | |
+|---|---|
+| 01 | u8, 1 in the full header, 0 in a shorter one without the root-motion channel |
+| 04 | u16 joints; 06 u16 animation channels (joints + 1 with root motion) |
+| 10 | u32 parent table (u8, FF = root); at 0C in the short header |
+| 18 | u32 inverse bind matrices (3x4 row-major) |
+| 1C | u32 the same matrices without scale, for normals; equal to 18 when no joint is scaled |
+| 20, 24 | u32 mesh order table (u8), u32 mesh count (full header) |
+
+There are no joint names anywhere in the archives. Joint 12 of Celine's skeleton is uninitialised memory in both tables; the tools place it between its two children (the whiskers). The corners of Linguini's lower lip and Celine's whiskers carry an even scale.
+
+## Animation clip (0x9B14DD74)
+f32 length in seconds, u32 track groups (always 3), u32 offset of their 40-byte records: position, rotation, scale. One track per joint; with the full skeleton header track 0 is root motion and joint i uses track i + 1.
+
+| At | Track group |
+|---|---|
+| 00 | u8 kind (0 position, 1 rotation, 2 scale), u8, u8, u8 |
+| 04 | u8 components, u8 bytes per value, u8 tracks, u8 default tracks, u8 constant tracks |
+| 0C, 10 | f32 seconds per frame, f32 frames per second (30) |
+| 14, 18 | u32 default value, u32 constant values |
+| 1C | u32 track order (u8 each): default ones, constant ones, keyed ones |
+| 20, 24 | u32 key blocks, u32 block table |
+
+A block is {u32 offset, u32 keys, u16 bytes per key, u16 tracks, u32}. It holds the next tracks of the order list, which share their key frames. A key is u32 frame, then the values. Everything is plain floats; rotations are quaternions x y z w. Values between keys are interpolated by the viewer (linear, the short way round for rotations).
+
+Transforms are relative to the parent. A joint's scale moves its children but is not passed on to them, as with Maya's segment scale compensation: position = parent position + parent rotation x (parent scale x offset). The skinning matrix is that times the stored inverse bind matrix. This rule is not written in the files; it was found by testing which one keeps gripping hands still.
+
+A character asset (0x098E112C) starts with the u64 model id and names its animation set at +0x30. Sets (0x6188B5F2) and lists (0x69DCEB73) name clips by a short id: the top 8 bits are the upper half of the full id, the low 24 the lower half.
+
+## Cinematic (0xC5087DAD)
+u32 actors, u32 shots, u32 header size, u32 shot table; then {size, offset} per actor. An actor record starts with the u64 model id. The shot table has {offset, size} per shot, counted from the end of the header.
+
+A shot: u32 actors, u32 camera size, u32 camera offset, f32 seconds; then {u32 actor, u32 size, u32 offset} for each actor in it, whose data is an ordinary clip in level coordinates. Camera: f32 frames per second, u32 frames, u32, u32 size, then per frame a quaternion, a position and the vertical field of view in radians. It looks along its +Z axis with +Y up.
 
 ## Material and effect
 Material: u64 effect; +0x14 u8 parameter count; +0x18 {u8 type, u8 semantic, u16 count, u32 offset}. Type 3 is a texture, with its id at offset + 8; type 0 is floats. Parameter i is named by entry i of the effect's table (u32 table offset at 0, u8 count at 4, 12-byte entries starting with a name offset). Effect +0x1E is the u16 shader count, +0x28 has 32-byte records starting with the shader pair id. The shader pair's vertex declaration id is at +0x10.

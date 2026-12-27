@@ -117,6 +117,24 @@ struct App {
     std::vector<V3> boneRot;                        // test pose, degrees
     bool boneNames = false, swing = false, showSkeleton = false;
     float pressX = 0, pressY = 0;
+    // animation
+    std::vector<ClipRef> clips;                     // for the current model
+    Clip clip;
+    bool hasClip = false, playing = true, loop = true, rootMotion = false, anyClip = false, showClips = false;
+    float frame = 0, speed = 1;
+    std::vector<const Asset*> cines;
+    struct Cine {                                   // an opened cinematic
+        Cinematic c;
+        std::vector<Model> models;                  // one per different model id
+        std::vector<int> modelOf;                   // actor -> model, -1 = missing
+        std::vector<char> hide;
+        std::vector<Pose> poses;
+        std::vector<SceneItem> items;
+        u64 id = 0;
+        int shot = 0;
+    } cine;
+    bool isCine = false, filmCam = true, withLevel = true;
+    std::unique_ptr<Model> level;                   // surroundings of cinematics
 };
 static App A;
 static void say(const std::string& s, bool err = false) { A.status = s; A.error = err; }
@@ -129,7 +147,14 @@ static void updatePose() {
     auto& b = A.model.bones;
     bool any = A.swing;
     for (auto& r : A.boneRot) any |= r.x != 0 || r.y != 0 || r.z != 0;
-    A.opt.pose.clear();
+    A.opt.pose.clear(); A.opt.skin.clear();
+    if (A.hasClip && !A.isCine) {
+        Pose p;
+        poseClip(A.clip, A.model, A.frame, A.rootMotion, p);
+        A.opt.skin = p.skin;
+        if (!b.empty()) A.opt.pose = p.world;
+        return;
+    }
     if (!any || b.empty()) return;
     for (size_t i = 0; i < b.size(); i++) {
         V3 r = i < A.boneRot.size() ? A.boneRot[i] : V3{ 0, 0, 0 };
@@ -145,11 +170,129 @@ static void updatePose() {
         }
         int p = b[i].parent;
         A.opt.pose.push_back((p >= 0 && size_t(p) < i ? A.opt.pose[p] * (b[p].world.inverse() * b[i].world) : b[i].world) * R);
+        A.opt.skin.push_back(A.opt.pose[i] * b[i].world.inverse());
     }
 }
 static void resetPose() { A.boneRot.assign(A.model.bones.size(), V3{ 0, 0, 0 }); A.swing = false; }
 
+// ---- animation -----------------------------------------------------------------
+static float clipFrames() { return A.isCine ? A.cine.c.length * A.cine.c.fps : A.clip.length; }
+static void advance(float dt) {
+    if (!A.isCine && !A.hasClip) return;
+    const float len = clipFrames(), fps = A.isCine ? A.cine.c.fps : A.clip.fps;
+    if (A.playing && len > 0) {
+        A.frame += std::min(dt, 0.25f) * fps * A.speed;
+        if (A.frame > len || A.frame < 0) { if (A.loop) { A.frame = fmodf(A.frame, len); if (A.frame < 0) A.frame += len; } else { A.frame = std::min(len, std::max(0.f, A.frame)); A.playing = false; } }
+    }
+    A.frame = std::min(len, std::max(0.f, A.frame));
+}
+static void frameClip(bool always) {                // fit the whole movement in the view, if it leaves it
+    V3 lo{ 1e30f, 1e30f, 1e30f }, hi{ -1e30f, -1e30f, -1e30f };
+    Pose p;
+    size_t all = 1;
+    for (auto& m : A.model.meshes) all += m.geo->pos.size();
+    const size_t step = std::max<size_t>(1, all / 1500);
+    for (int k = 0; k <= 8; k++) {
+        poseClip(A.clip, A.model, A.clip.length * k / 8, A.rootMotion, p);
+        for (auto& m : A.model.meshes) for (size_t v = 0; v < m.geo->pos.size(); v += step) {
+            V3 q = m.geo->pos[v];
+            if (!m.geo->skin.empty() && !A.model.bones.empty()) {
+                V3 r{ 0, 0, 0 };
+                for (int j = 0; j < 4; j++) if (m.geo->skin[v].w[j] > 0 && m.geo->skin[v].j[j] < p.skin.size()) r = r + p.skin[m.geo->skin[v].j[j]].point(q) * m.geo->skin[v].w[j];
+                q = r;
+            } else { q = m.matrix.point(q); if (m.bone >= 0 && size_t(m.bone) < p.skin.size()) q = p.skin[m.bone].point(q); }
+            for (int j = 0; j < 3; j++) { (&lo.x)[j] = std::min((&lo.x)[j], (&q.x)[j]); (&hi.x)[j] = std::max((&hi.x)[j], (&q.x)[j]); }
+        }
+    }
+    if (lo.x > hi.x) return;
+    const V3 c = (lo + hi) * 0.5f, d = hi - lo, off = c - A.cam.target;
+    const float r = std::max(1e-4f, sqrtf(dot(d, d)) / 2);
+    if (!always && sqrtf(dot(off, off)) + r < A.cam.dist * 0.5f && r > A.cam.dist * 0.12f) return;
+    A.cam.target = c; A.cam.radius = r; A.cam.dist = r * 2.75f;
+}
+static void playClip(u64 id) {
+    try { A.clip = A.arc->loadClip(id); A.hasClip = true; A.playing = true; A.frame = 0; frameClip(false); say(strf("%s: %g frames, %.2f seconds", A.clip.name.c_str(), A.clip.length, A.clip.length / A.clip.fps)); }
+    catch (std::exception& e) { A.hasClip = false; say(e.what(), true); }
+}
+static V3 turn(const float* q, V3 v) {
+    V3 u{ q[0], q[1], q[2] }, t = cross(u, v) * 2.f;
+    return v + t * q[3] + cross(u, t);
+}
+static void updateCine() {                          // poses of everyone in the current shot, and the camera
+    auto& C = A.cine;
+    C.items.clear();
+    A.cam.film = false;
+    if (C.c.shots.empty()) return;
+    const float t = A.frame / C.c.fps;
+    int s = 0;
+    while (s + 1 < int(C.c.shots.size()) && t >= C.c.shots[s + 1].start - 1e-4f) s++;
+    C.shot = s;
+    auto& S = C.c.shots[s];
+    const float f = std::max(0.f, (t - S.start) * C.c.fps);
+    if (A.withLevel && A.level) C.items.push_back({ A.level.get(), nullptr, true });
+    C.poses.resize(S.actor.size());
+    for (size_t i = 0; i < S.actor.size(); i++) {
+        const int who = S.actor[i].first, m = C.modelOf[who];
+        if (m < 0 || C.hide[who]) continue;
+        poseClip(S.actor[i].second, C.models[m], f, true, C.poses[i]);
+        C.items.push_back({ &C.models[m], &C.poses[i], false });
+    }
+    const size_t n = S.cam.size() / 8;
+    if (!n) return;
+    const size_t a = std::min(size_t(f), n - 1), b = std::min(a + 1, n - 1);
+    const float k = std::min(1.f, f - float(a)), *x = &S.cam[8 * a], *y = &S.cam[8 * b];
+    float q[4], p[4], d = 0, l = 0;
+    for (int j = 0; j < 4; j++) d += x[j] * y[j];
+    for (int j = 0; j < 4; j++) { q[j] = x[j] + ((d < 0 ? -y[j] : y[j]) - x[j]) * k; l += q[j] * q[j]; p[j] = x[4 + j] + (y[4 + j] - x[4 + j]) * k; }
+    if (l < 1e-9f) return;
+    for (float& j : q) j /= sqrtf(l);
+    A.cam.filmEye = { p[0], p[1], p[2] }; A.cam.filmDir = turn(q, V3{ 0, 0, 1 }); A.cam.filmUp = turn(q, V3{ 0, 1, 0 });
+    A.cam.filmFov = p[3] > 0.02f && p[3] < 3.f ? p[3] : 0.66f;
+    A.cam.film = A.filmCam;
+}
+static void freeCamera() {                          // go on from where the film camera is
+    if (!A.cam.film) return;
+    V3 d = A.cam.filmDir;
+    A.cam.film = A.filmCam = false;
+    A.cam.pitch = asinf(std::min(1.f, std::max(-1.f, -d.y))); A.cam.yaw = atan2f(-d.x, -d.z);
+    A.cam.dist = 12; A.cam.radius = 8;
+    A.cam.target = A.cam.filmEye + d * A.cam.dist;
+}
+static void showModel(Model&& m, u64 id, bool level);
+static void needLevel() {
+    if (A.level || !A.placed) return;
+    SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    try { A.level.reset(new Model(A.arc->loadLevel())); } catch (std::exception& e) { A.level.reset(new Model()); say(e.what(), true); }
+}
+static void openCinematic(u64 id) {
+    try {
+        SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        App::Cine c;
+        c.id = id; c.c = A.arc->loadCinematic(id);
+        std::map<u64, int> known;
+        int missing = 0;
+        for (u64 a : c.c.actors) {
+            if (!known.count(a)) {
+                known[a] = -1;
+                try { c.models.push_back(A.arc->loadModel(a)); known[a] = int(c.models.size()) - 1; } catch (std::exception&) {}
+            }
+            c.modelOf.push_back(known[a]); missing += known[a] < 0;
+        }
+        c.hide.assign(c.c.actors.size(), 0);
+        Model empty;
+        empty.name = c.c.name;
+        showModel(std::move(empty), 0, false);
+        A.cine = std::move(c);
+        A.isCine = true; A.current = 0; A.playing = true; A.frame = 0; A.filmCam = true; A.opt.grid = false; A.tab = 0; A.focusTab = true;
+        A.cam.radius = 8; A.cam.dist = 20;
+        if (A.withLevel) needLevel();
+        say(strf("%s: %.1f seconds, %d shots, %d actors", A.cine.c.name.c_str(), A.cine.c.length, int(A.cine.c.shots.size()), int(A.cine.c.actors.size())) + (missing ? strf(", %d missing", missing) : ""), missing > 0);
+    } catch (std::exception& e) { say(e.what(), true); }
+}
+
 static void frameModel() {
+    if (A.isCine) { A.filmCam = true; return; }
+    if (A.hasClip) { frameClip(true); return; }
     std::vector<float> c[3];
     for (size_t i = 0; i < A.model.meshes.size(); i++) {
         if (i < A.hidden.size() && A.hidden[i]) continue;
@@ -178,13 +321,17 @@ static void pickKit(bool level) {                   // the kit for characters, o
 static void showModel(Model&& m, u64 id, bool level) {
     if (A.kits.size() && (A.kit < 0 || level != A.isLevel || !A.hasModel)) pickKit(level);
     A.model = std::move(m);
+    if (A.isCine) A.opt.grid = true;
     A.hasModel = true; A.isLevel = level; A.current = id;
+    A.isCine = false; A.cam.film = false; A.cine = App::Cine();
+    A.hasClip = false; A.frame = 0; A.clips.clear(); A.anyClip = false;
+    if (!level && id) A.clips = A.arc->clipsFor(A.model);
     A.hidden.assign(A.model.meshes.size(), 0);
     A.opt.baked = level;
     A.code.clear(); A.codeFor = 0; A.codeMat = 0;
     A.issues = checkSkeleton(A.model, &A.boneVerts);
     resetPose();
-    A.selMesh = -1; A.uvMesh = -1; A.opt.bone = A.model.bones.empty() ? -1 : 0; A.opt.highlight = -1;
+    A.boneNames = false; A.selMesh = -1; A.uvMesh = -1; A.opt.bone = A.model.bones.empty() ? -1 : 0; A.opt.highlight = -1;
     A.cam.yaw = 0.5f; A.cam.pitch = level ? 0.5f : 0.15f;
     frameModel();
     say(strf("%s: %d meshes, %d triangles, %d vertices", A.model.name.c_str(), int(A.model.meshes.size()), int(A.model.triCount()), int(A.model.vertCount())) +
@@ -202,6 +349,9 @@ static void openArchive(const std::string& p) {
         std::unique_ptr<Archive> a(new Archive(p));
         renderClear();
         A.arc = std::move(a);
+        A.isCine = false; A.hasClip = false; A.clips.clear(); A.cine = App::Cine(); A.level.reset(); A.cam.film = false; A.opt.pose.clear(); A.opt.skin.clear();
+        A.cines = A.arc->byType(T_CINEMATIC);
+        std::sort(A.cines.begin(), A.cines.end(), [](const Asset* x, const Asset* y) { return _stricmp(x->name.c_str(), y->name.c_str()) < 0; });
         A.model = Model(); A.hasModel = false; A.texSel = 0; A.hidden.clear(); A.models.clear(); A.current = 0; A.isLevel = false;
         for (auto* m : A.arc->byType(T_MODEL)) A.models.push_back({ m->id, m->name });
         std::sort(A.models.begin(), A.models.end(), [](const ModelRow& x, const ModelRow& y) { return _stricmp(x.name.c_str(), y.name.c_str()) < 0; });
@@ -264,7 +414,7 @@ static DWORD WINAPI jobMain(void*) {
     return 0;
 }
 static void startJob(const std::string& dir, bool images) {
-    J.arc = A.arc->path; J.fmt = EXPORT_FORMATS[A.fmt].key; J.dir = dir; J.o = A.ex; J.images = images;
+    J.arc = A.arc->path; J.fmt = EXPORT_FORMATS[A.fmt].key; J.dir = dir; J.o = A.ex; J.o.clip = A.hasClip ? A.clip.id : 0; J.images = images;
     J.done = J.failed = J.cancel = 0; J.note.clear(); J.firstError.clear();
     makeDirs(dir);
     J.running = 1;
@@ -334,6 +484,15 @@ static void leftPanel() {
             ImGui::Text("%d ticked", t);
             ImGui::EndTabItem();
         }
+        if (!A.cines.empty() && ImGui::BeginTabItem(strf("Scenes (%d)###c", int(A.cines.size())).c_str())) {
+            ImGui::TextWrapped("The cinematics of this archive, with their own camera.");
+            ImGui::BeginChild("cl", ImVec2(0, 0), ImGuiChildFlags_Borders);
+            u64 want = 0;
+            for (auto* c : A.cines) { ImGui::PushID(c); if (ImGui::Selectable(c->name.c_str(), A.isCine && A.cine.id == c->id)) want = c->id; helpTip(c->name.c_str()); ImGui::PopID(); }
+            ImGui::EndChild();
+            if (want) openCinematic(want);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(strf("Textures (%d)###t", int(A.textures.size())).c_str())) {
             A.texFilter.Draw("##tf", -1);
             std::vector<const Asset*> rows;
@@ -362,6 +521,30 @@ static void leftPanel() {
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
+    }
+}
+
+static std::string clockText(float frames, float fps) { float s = frames / std::max(1.f, fps); return strf("%d:%05.2f", int(s) / 60, fmodf(s, 60)); }
+static void transport() {                           // play bar under the 3D view
+    const float fs = ImGui::GetFontSize(), len = clipFrames(), fps = A.isCine ? A.cine.c.fps : A.clip.fps;
+    if (ImGui::Button(A.playing ? "Pause" : "Play", ImVec2(fs * 4, 0))) { A.playing = !A.playing; if (A.playing && !A.loop && A.frame >= len) A.frame = 0; }
+    helpTip("Play or pause (space). The , and . keys step one frame.");
+    ImGui::SameLine();
+    const std::string label = strf("%.0f / %.0f   ", A.frame, len) + clockText(A.frame, fps);
+    ImGui::SetNextItemWidth(std::max(fs * 6, ImGui::GetContentRegionAvail().x - fs * (A.isCine ? 24.f : 26.f)));
+    ImGui::BeginDisabled(len <= 0);
+    if (ImGui::SliderFloat("##time", &A.frame, 0, std::max(len, 0.001f), label.c_str(), ImGuiSliderFlags_AlwaysClamp)) A.playing = false;
+    ImGui::EndDisabled();
+    helpTip("Frame. Drag to scrub.");
+    ImGui::SameLine(); ImGui::SetNextItemWidth(fs * 5);
+    ImGui::SliderFloat("##speed", &A.speed, 0.1f, 3, "%.2fx", ImGuiSliderFlags_Logarithmic); helpTip("Speed");
+    ImGui::SameLine(); ImGui::Checkbox("Loop", &A.loop);
+    if (A.isCine) {
+        ImGui::SameLine(); if (ImGui::Checkbox("Film camera", &A.filmCam) && !A.filmCam) { A.filmCam = true; A.cam.film = true; freeCamera(); } helpTip("Use the scene's own camera. Dragging in the view switches to a free one.");
+        ImGui::SameLine(); if (ImGui::Checkbox("Level", &A.withLevel) && A.withLevel) needLevel(); helpTip("Show the level around the scene");
+    } else {
+        ImGui::SameLine(); if (ImGui::Checkbox("Root motion", &A.rootMotion)) frameClip(false); helpTip("Move the model through space where the clip does. Off: play in place.");
+        ImGui::SameLine(); if (ImGui::Button("Stop")) { A.hasClip = false; resetPose(); frameModel(); } helpTip("Back to the bind pose");
     }
 }
 
@@ -412,21 +595,25 @@ static void viewport() {
     }
     A.opt.kit = A.kit >= 0 && A.kit < int(A.kits.size()) ? &A.kits[A.kit] : nullptr;
     A.opt.time = float(ImGui::GetTime());
+    advance(ImGui::GetIO().DeltaTime);
     updatePose();
+    if (A.isCine) updateCine();
+    const bool bar = A.isCine || A.hasClip;
     ImVec2 sz = ImGui::GetContentRegionAvail(), p0 = ImGui::GetCursorScreenPos();
-    int w = std::max(16, int(sz.x)), h = std::max(16, int(sz.y));
+    int w = std::max(16, int(sz.x)), h = std::max(16, int(sz.y - (bar ? ImGui::GetFrameHeightWithSpacing() : 0)));
     if (!A.hasModel) { ImGui::TextDisabled("Pick a model on the left."); return; }
-    unsigned t = renderScene(*A.arc, A.model, A.hidden, A.cam, A.opt, w, h);
+    unsigned t = renderScene(*A.arc, A.model, A.hidden, A.cam, A.opt, w, h, A.isCine ? A.cine.items : std::vector<SceneItem>());
     ImGui::Image((ImTextureID)(intptr_t)t, ImVec2(float(w), float(h)), ImVec2(0, 1), ImVec2(1, 0));
     ImGui::SetCursorScreenPos(p0);
     ImGui::InvisibleButton("view", ImVec2(float(w), float(h)), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
     ImGuiIO& io = ImGui::GetIO();
+    if (A.cam.film && ((act && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) || (hov && io.MouseWheel != 0))) freeCamera();
     if (act && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0) && !io.KeyShift) {
         A.cam.yaw -= io.MouseDelta.x * 0.008f;
         A.cam.pitch = std::min(1.55f, std::max(-1.55f, A.cam.pitch + io.MouseDelta.y * 0.008f));
     }
-    V3 f = normalize(A.cam.target - A.cam.eye()), r = normalize(cross(f, V3{ 0, 1, 0 })), u = cross(r, f);
+    V3 f = A.cam.forward(), r = normalize(cross(f, V3{ 0, 1, 0 })), u = cross(r, f);
     if (act && (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0) || (io.KeyShift && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0)))) {
         float k = A.cam.dist * 0.845f / h;
         A.cam.target = A.cam.target - r * (io.MouseDelta.x * k) + u * (io.MouseDelta.y * k);
@@ -434,7 +621,7 @@ static void viewport() {
     if (hov && io.MouseWheel != 0) A.cam.dist = std::min(A.cam.radius * 60, std::max(A.cam.radius * 0.01f, A.cam.dist * powf(0.87f, io.MouseWheel)));
     if (hov && !io.WantTextInput) {
         float s = A.cam.dist * io.DeltaTime * (io.KeyShift ? 2.5f : 0.8f);
-        auto mv = [&](ImGuiKey k, V3 d) { if (ImGui::IsKeyDown(k)) A.cam.target = A.cam.target + d * s; };
+        auto mv = [&](ImGuiKey k, V3 d) { if (ImGui::IsKeyDown(k)) freeCamera(), A.cam.target = A.cam.target + d * s; };
         mv(ImGuiKey_W, f); mv(ImGuiKey_S, f * -1.f); mv(ImGuiKey_D, r); mv(ImGuiKey_A, r * -1.f); mv(ImGuiKey_E, u); mv(ImGuiKey_Q, u * -1.f);
     }
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -464,11 +651,16 @@ static void viewport() {
         dl->AddText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(255, 190, 120, 255), t.c_str());
     }
     std::string hint = "Drag: orbit   Right-drag: pan   Wheel: zoom   WASD QE: move   F: frame";
+    if (A.isCine) hint = strf("Shot %d of %d", A.cine.shot + 1, int(A.cine.c.shots.size())) + (A.cam.film ? "   Drag for a free camera" : "   F: back to the film camera");
     dl->AddText(ImVec2(p0.x + 10, p0.y + h - ImGui::GetTextLineHeight() - 8), IM_COL32(255, 255, 255, 110), hint.c_str());
+    if (bar) {
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + h + ImGui::GetStyle().ItemSpacing.y));
+        transport();
+    }
 }
 
 static void uvView() {
-    if (!A.hasModel) { ImGui::TextDisabled("Pick a model on the left."); return; }
+    if (!A.hasModel || A.model.meshes.empty()) { ImGui::TextDisabled("Pick a model on the left."); return; }
     if (A.uvMesh >= int(A.model.meshes.size())) A.uvMesh = -1;
     if (A.uvMesh < 0) A.uvMesh = A.selMesh >= 0 ? A.selMesh : 0;
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
@@ -553,7 +745,7 @@ static void skeletonPanel() {
     int worst = 0;
     for (auto& i : A.issues) worst = std::max(worst, i.level);
     if (A.showSkeleton) { ImGui::SetNextItemOpen(true); A.showSkeleton = false; }
-    if (!ImGui::CollapsingHeader(strf("Skeleton (%d)###sk", int(m.bones.size())).c_str())) return;
+    if (!ImGui::CollapsingHeader(strf("%s (%d)###sk", m.nodeTree ? "Node tree" : "Skeleton", int(m.bones.size())).c_str())) return;
     if (worst == 0) ImGui::TextColored(ImVec4(.55f, .85f, .55f, 1), "Check passed: no problems found");
     else ImGui::TextColored(worst == 2 ? ImVec4(1, .45f, .4f, 1) : ImVec4(1, .8f, .4f, 1), worst == 2 ? "The check found errors" : "The check found something to look at");
     if (!A.issues.empty() && ImGui::TreeNodeEx(strf("Details (%d)###iss", int(A.issues.size())).c_str(), worst ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
@@ -568,6 +760,9 @@ static void skeletonPanel() {
         }
         ImGui::TreePop();
     }
+    ImGui::SetNextItemWidth(-1);
+    static ImGuiTextFilter find;
+    if (ImGui::InputTextWithHint("##bf", "Find a bone", find.InputBuf, IM_ARRAYSIZE(find.InputBuf))) find.Build();
     ImGui::Checkbox("Show", &A.opt.bones); ImGui::SameLine();
     ImGui::Checkbox("Names", &A.boneNames); ImGui::SameLine();
     ImGui::Checkbox("Axes", &A.opt.boneAxes); ImGui::SameLine();
@@ -604,12 +799,69 @@ static void skeletonPanel() {
         if (ImGui::IsItemClicked()) { A.opt.bone = i; A.opt.bones = true; }
         if (open) { for (int k = i + 1; k < int(m.bones.size()); k++) if (m.bones[k].parent == i) node(k); ImGui::TreePop(); }
     };
-    for (int i = 0; i < int(m.bones.size()); i++) if (m.bones[i].parent < 0) node(i);
+    if (find.IsActive()) {
+        for (int i = 0; i < int(m.bones.size()); i++) if (find.PassFilter(m.bones[i].name.c_str())) { ImGui::PushID(i); if (ImGui::Selectable(m.bones[i].name.c_str(), i == A.opt.bone)) { A.opt.bone = i; A.opt.bones = true; } ImGui::PopID(); }
+    } else for (int i = 0; i < int(m.bones.size()); i++) if (m.bones[i].parent < 0) node(i);
     ImGui::EndChild();
 }
 
+static void clipPanel() {
+    int good = 0;
+    for (auto& c : A.clips) good += c.fit > 0;
+    if (A.clips.empty()) return;
+    if (A.showClips) { ImGui::SetNextItemOpen(true); A.showClips = false; }
+    if (!ImGui::CollapsingHeader(strf("Animations (%d)###an", good).c_str(), good ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+    static ImGuiTextFilter find;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##af", "Find an animation", find.InputBuf, IM_ARRAYSIZE(find.InputBuf))) find.Build();
+    std::vector<const ClipRef*> rows;
+    for (auto& c : A.clips) if ((c.fit > 0 || A.anyClip) && find.PassFilter(c.name.c_str())) rows.push_back(&c);
+    ImGui::BeginChild("clips", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * std::min<size_t>(12, rows.size() + 1)), ImGuiChildFlags_Borders);
+    u64 want = 0;
+    if (rows.empty()) ImGui::TextDisabled("No animation matches.");
+    if (ImGui::IsWindowFocused() && A.hasClip) {
+        int d = ImGui::IsKeyPressed(ImGuiKey_DownArrow) - ImGui::IsKeyPressed(ImGuiKey_UpArrow);
+        if (d) for (int k = 0; k < int(rows.size()); k++) if (rows[k]->id == A.clip.id) { if (k + d >= 0 && k + d < int(rows.size())) { want = rows[k + d]->id; ImGui::SetScrollY((k + d + 0.5f) * ImGui::GetTextLineHeightWithSpacing() - ImGui::GetWindowHeight() / 2); } break; }
+    }
+    ImGuiListClipper cl;
+    cl.Begin(int(rows.size()), ImGui::GetTextLineHeightWithSpacing());
+    while (cl.Step()) for (int k = cl.DisplayStart; k < cl.DisplayEnd; k++) {
+        const ClipRef& c = *rows[k];
+        ImGui::PushID(k);
+        if (!c.fit) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (ImGui::Selectable(c.name.c_str(), A.hasClip && A.clip.id == c.id)) want = c.id;
+        if (!c.fit) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s\n%g frames, %.2f seconds\n%s", c.name.c_str(), c.frames, c.frames / 30, c.fit == 2 ? "The game uses it for this character" : c.fit ? "Made for this skeleton" : "Same number of bones, but probably made for something else");
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    if (good < int(A.clips.size())) { ImGui::Checkbox("Others with this many bones", &A.anyClip); }
+    if (want) playClip(want);
+}
+static void actorPanel() {
+    auto& C = A.cine;
+    ImGui::TextWrapped("%s", C.c.name.c_str());
+    ImGui::TextDisabled("%.1f seconds, %d shots, %d actors", C.c.length, int(C.c.shots.size()), int(C.c.actors.size()));
+    ImGui::SeparatorText(strf("In shot %d", C.shot + 1).c_str());
+    ImGui::BeginChild("act", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 2.4f), ImGuiChildFlags_Borders);
+    u64 open = 0;
+    if (!C.c.shots.empty()) for (auto& a : C.c.shots[C.shot].actor) {
+        const int m = C.modelOf[a.first];
+        ImGui::PushID(a.first);
+        bool v = !C.hide[a.first];
+        if (ImGui::Checkbox("##v", &v)) C.hide[a.first] = !v;
+        ImGui::SameLine();
+        if (ImGui::Selectable(m < 0 ? "(missing model)" : C.models[m].name.c_str()) && m >= 0) open = C.c.actors[a.first];
+        helpTip("Click to open this model on its own");
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::TextWrapped("The game's scenes have no sound here. Export works on models, not on scenes.");
+    if (open) selectModel(open);
+}
 static void rightPanel() {
     if (!A.hasModel) return;
+    if (A.isCine) { actorPanel(); return; }
     Model& m = A.model;
     ImGui::TextWrapped("%s", m.name.c_str());
     ImGui::TextDisabled("%d meshes, %d materials, %d bones", int(m.meshes.size()), int(m.materials.size()), int(m.bones.size()));
@@ -670,6 +922,7 @@ static void rightPanel() {
             ImGui::PopID();
         }
     }
+    clipPanel();
     if (!m.bones.empty()) skeletonPanel();
 }
 
@@ -725,10 +978,11 @@ static void exportDialog() {
     ImGui::SeparatorText("Format");
     for (int i = 0; i < EXPORT_FORMAT_COUNT; i++) ImGui::RadioButton(EXPORT_FORMATS[i].label, &A.fmt, i);
     ImGui::SeparatorText("What");
-    ImGui::BeginDisabled(!A.hasModel); ImGui::RadioButton(A.isLevel ? "The whole level" : ("Current model: " + A.model.name).c_str(), &A.scope, 0); ImGui::EndDisabled();
+    if (A.isCine && A.scope == 0) A.scope = 2;
+    ImGui::BeginDisabled(!A.hasModel || A.isCine); ImGui::RadioButton(A.isLevel ? "The whole level" : ("Current model: " + A.model.name).c_str(), &A.scope, 0); ImGui::EndDisabled();
     ImGui::BeginDisabled(!ticked); ImGui::RadioButton(strf("Ticked models (%d)", ticked).c_str(), &A.scope, 1); ImGui::EndDisabled();
     ImGui::RadioButton(strf("All models in this archive (%d)", int(A.models.size())).c_str(), &A.scope, 2);
-    if (A.scope == 1 && !ticked) A.scope = 0;
+    if (A.scope == 1 && !ticked) A.scope = A.isCine ? 2 : 0;
     ImGui::SeparatorText("Options");
     ImGui::Checkbox("Textures", &A.ex.textures); ImGui::SameLine();
     ImGui::Checkbox("Skeleton and weights", &A.ex.skeleton); ImGui::SameLine();
@@ -737,6 +991,20 @@ static void exportDialog() {
     ImGui::Checkbox("Decompiled shaders (BRRES)", &A.ex.shaders);
     ImGui::EndDisabled();
     helpTip("Builds the Wii materials from the game's shaders (light map, bright map, vertex colours, blending) and saves the decompiled shader code in a \"shaders\" folder next to the .brres.");
+    {
+        int good = 0;
+        for (auto& c : A.clips) good += c.fit > 0;
+        const bool one = A.scope == 0 && A.hasClip, can = formatHasAnimation(EXPORT_FORMATS[A.fmt].key) && A.ex.skeleton && !(A.scope == 0 && (A.isLevel || A.clips.empty()));
+        if (A.ex.clips == 1 && !one) A.ex.clips = 0;
+        ImGui::SeparatorText("Animations");
+        ImGui::BeginDisabled(!can);
+        ImGui::RadioButton("None", &A.ex.clips, 0); ImGui::SameLine();
+        ImGui::RadioButton(A.scope == 0 && good ? strf("All (%d)", good).c_str() : "All", &A.ex.clips, 2); helpTip("FBX and glTF keep all of them in one file. DAE and SMD get one file per animation."); ImGui::SameLine();
+        ImGui::Checkbox("Root motion", &A.ex.rootMotion); helpTip("Keep the movement through space. Off: every animation plays in place.");
+        ImGui::BeginDisabled(!one); ImGui::RadioButton(one ? strf("Playing now: %s", A.clip.name.c_str()).c_str() : "The one playing now", &A.ex.clips, 1); ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if (!formatHasAnimation(EXPORT_FORMATS[A.fmt].key)) ImGui::TextDisabled("BRRES and PMX files hold no animations.");
+    }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
     ImGui::InputFloat("Scale", &A.ex.scale, 0, 0, "%.4f");
     if (!(A.ex.scale > 1e-6f)) A.ex.scale = 1;
@@ -810,7 +1078,7 @@ static void ui() {
     }
     if (about) ImGui::OpenPopup("About");
     if (ImGui::BeginPopup("About")) {
-        ImGui::Text("Ratatouille Model Viewer 1.1");
+        ImGui::Text("Ratatouille Model Viewer 1.4");
         ImGui::Text("Reads the Xbox 360 version's .ho archives (Heavy Iron Studios, 2007).");
         ImGui::TextDisabled("Uses Dear ImGui and stb_image_write.");
         ImGui::EndPopup();
@@ -819,6 +1087,11 @@ static void ui() {
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E, false) && A.arc) A.openExport = true;
     if (!io.WantTextInput && !io.KeyCtrl) {
         if (ImGui::IsKeyPressed(ImGuiKey_F, false)) frameModel();
+        if ((A.hasClip || A.isCine) && !ImGui::IsAnyItemActive()) {
+            if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) A.playing = !A.playing;
+            int d = ImGui::IsKeyPressed(ImGuiKey_Period) - ImGui::IsKeyPressed(ImGuiKey_Comma);
+            if (d) { A.playing = false; A.frame = roundf(A.frame) + d; }
+        }
         for (int i = 0; i < VM_COUNT; i++) if (ImGui::IsKeyPressed(i == 9 ? ImGuiKey_0 : ImGuiKey(ImGuiKey_1 + i), false)) A.opt.mode = i;
     }
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -957,10 +1230,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
             writeFile(args.size() > k + 2 ? args[k + 2] : "sweep.txt", log.data(), log.size());
             return 0;
         }
-        if (args[k + 1] == "@level") selectLevel(); else for (auto& m : A.models) if (m.name == args[k + 1]) { selectModel(m.id); break; }
+        // name@clip@frame opens a model with a paused clip, @cine@name@frame a scene
+        std::string an, fr;
+        { std::string& q = args[k + 1]; size_t i = q.find('@', 1); if (i != std::string::npos) { an = q.substr(i + 1); q.resize(i); size_t j = an.find('@'); if (j != std::string::npos) { fr = an.substr(j + 1); an.resize(j); } } }
+        if (args[k + 1] == "@cine") { for (auto* c : A.cines) if (c->name == an) { openCinematic(c->id); break; } A.playing = false; A.frame = float(atof(fr.c_str())); }
+        else if (args[k + 1] == "@level") selectLevel(); else for (auto& m : A.models) if (m.name == args[k + 1]) { selectModel(m.id); break; }
+        if (!A.isCine && !an.empty()) { for (auto& c : A.clips) if (c.name == an) { playClip(c.id); break; } A.playing = false; A.frame = float(atof(fr.c_str())); }
         if (args.size() > k + 2) A.opt.mode = std::min(VM_COUNT - 1, std::max(0, atoi(args[k + 2].c_str()) - 1));
         if (args.size() > k + 3) { A.tab = atoi(args[k + 3].c_str()); A.focusTab = true; if (A.tab == 2 && A.hasModel && !A.model.materials.empty()) A.texSel = A.model.materials[0].diffuse(); }
-        if (args.size() > k + 4) for (char c : args[k + 4]) { if (c == 'w') A.opt.wire = true; if (c == 'n') A.opt.normals = true; if (c == 't') A.opt.tangents = true; if (c == 'b') A.opt.bones = true; if (c == 'l') A.opt.baked = true; if (c == 'x') A.openExport = true; if (c == 's') { A.showSkeleton = true; A.boneNames = true; } if (c == 'c') A.showCode = true; if (c == 'p' && A.model.bones.size() > 8) { for (size_t q = 0; q < A.boneRot.size(); q += 7) A.boneRot[q].z = 25; } }
+        if (args.size() > k + 4) for (char c : args[k + 4]) { if (c == 'w') A.opt.wire = true; if (c == 'n') A.opt.normals = true; if (c == 't') A.opt.tangents = true; if (c == 'b') A.opt.bones = true; if (c == 'l') A.opt.baked = true; if (c == 'x') A.openExport = true; if (c == 's') { A.showSkeleton = true; A.boneNames = true; } if (c == 'c') A.showCode = true; if (c == '>') A.playing = true; if (c == 'r') A.rootMotion = true; if (c == 'p' && A.model.bones.size() > 8) { for (size_t q = 0; q < A.boneRot.size(); q += 7) A.boneRot[q].z = 25; } }
         if (args.size() > k + 5) { shot = args[k + 5]; shotFrames = 8; }
         if (args.size() > k + 6) A.cam.yaw = float(atof(args[k + 6].c_str()));
     }

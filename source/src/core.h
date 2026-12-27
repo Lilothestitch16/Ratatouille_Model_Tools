@@ -55,6 +55,7 @@ enum : u32 {
     T_MODEL = 0xA580A148, T_STATIC = 0x8B6A4513, T_SKIN = 0x1A2BE19E, T_SKELETON = 0x517F2609,
     T_MATERIAL = 0xB25B2452, T_EFFECT = 0x92527C4C, T_TEXTURE = 0xE9AA3502, T_BLOB = 0x4DB6973E,
     T_SHADER = 0x14F0B536, T_SHADERPAIR = 0xC3CF6C25, T_RENDERSTATE = 0xFFF701AC, T_LIGHTKIT = 0xB604E800,
+    T_CLIP = 0x9B14DD74, T_ANIMSET = 0x6188B5F2, T_CHARACTER = 0x098E112C, T_CINEMATIC = 0xC5087DAD,
     T_BSP = 0x0011731B, T_SIMPLEOBJECT = 0xAF4D6221, T_PLATFORM = 0x9D5F550F
 };
 
@@ -79,13 +80,14 @@ struct Material {
     std::string name;
     std::map<std::string, u64> tex; // role -> texture asset
     std::map<std::string, std::vector<float>> params;
+    u64 renderState = 0;            // replaces the effect's own states, usually to blend
     bool isFur() const { return tex.count("FurColor") > 0; }
     u64 diffuse() const;
     u64 role(const char* r) const { auto i = tex.find(r); return i == tex.end() ? 0 : i->second; }
 };
 
-struct Bone { std::string name; int parent; Mat4 world; };
-struct MeshInst { std::string name; GeometryP geo; int material; Mat4 matrix; };
+struct Bone { std::string name; int parent; Mat4 world; bool repaired = false; Mat4 inv = Mat4::identity(); };     // inv: the inverse bind matrix as stored, with its scale
+struct MeshInst { std::string name; GeometryP geo; int material; Mat4 matrix; int bone = -1; };   // bone: rigidly attached to it
 
 struct Model {
     std::string name;
@@ -93,6 +95,9 @@ struct Model {
     std::vector<MeshInst> meshes;
     std::vector<Material> materials;
     std::vector<Bone> bones;
+    bool nodeTree = false;          // bones are the nodes of a jointless model (level scenery)
+    bool rootTrack = true;          // clips carry a root motion track in front of the joints
+    u64 skeleton = 0;
     int missing = 0;
     size_t triCount() const { size_t n = 0; for (auto& m : meshes) n += m.geo->tris.size() / 3; return n; }
     size_t vertCount() const { size_t n = 0; for (auto& m : meshes) n += m.geo->pos.size(); return n; }
@@ -113,7 +118,34 @@ struct Image {
     int w = 0, h = 0;
     Bytes rgba;                     // top row first
     int alpha = 0;                  // 0 opaque, 1 cut-out, 2 blended
+    bool clear = false;             // no opaque part at all: such an alpha channel is a mask for something else unless the material blends
 };
+
+// ---- animation ---------------------------------------------------------
+struct Track {                      // position, rotation or scale of every joint
+    int comps = 3;
+    std::vector<float> rest;        // value per joint where nothing is keyed
+    struct Block { std::vector<int> joint; std::vector<u32> key; std::vector<float> v; };   // joints that share their key frames; v[key][joint][comp]
+    std::vector<Block> blocks;
+};
+struct Clip {
+    std::string name;
+    u64 id = 0;
+    float fps = 30, length = 0;     // length in frames
+    int tracks = 0, keys = 0;
+    Track part[3];
+};
+struct Pose { std::vector<Mat4> world, skin; };     // per bone: posed matrix, and the matrix that moves the bound vertices
+struct ClipRef { u64 id; std::string name; int tracks; float frames; int fit; };    // fit: 2 linked by the game, 1 matches the skeleton, 0 only the number of joints
+struct Cinematic {
+    std::string name;
+    std::vector<u64> actors;        // model ids
+    struct Shot { float start, length; std::vector<float> cam; std::vector<std::pair<int, Clip>> actor; };     // cam: 8 floats a frame: rotation, position, field of view
+    std::vector<Shot> shots;
+    float fps = 30, length = 0;     // seconds
+};
+Clip parseClip(const u8* p, size_t n);
+void poseClip(const Clip& c, const Model& m, float frame, bool rootMotion, Pose& out);
 
 class Archive {
 public:
@@ -129,6 +161,9 @@ public:
     Material loadMaterial(u64 id);
     Effect loadEffect(u64 material);                // the lit passes the game draws the material with
     std::vector<LightKit> lightKits() const;
+    Clip loadClip(u64 id) const;
+    std::vector<ClipRef> clipsFor(const Model& m) const;      // best fits first
+    Cinematic loadCinematic(u64 id) const;
     Bytes raw(u64 id) const { Span s = data(id); return Bytes(s.p, s.p + s.n); }
     TexInfo texInfo(u64 id) const;
     Image loadTexture(u64 id, int face = 0) const;
@@ -166,11 +201,16 @@ struct ExportOptions {
     bool textures = true;
     bool skeleton = true;
     bool vertexColors = false;
+    int clips = 0;                  // animations: 0 none, 1 one (clip or clipName), 2 all that belong to the model
+    u64 clip = 0;
+    std::string clipName;
+    bool rootMotion = false;        // keep the movement through space
     bool shaders = true;            // BRRES: build the materials from the game's shaders and save the decompiled code
 };
 struct ExportFormat { const char* key; const char* label; const char* ext; };
 extern const ExportFormat EXPORT_FORMATS[];
 extern const int EXPORT_FORMAT_COUNT;
+bool formatHasAnimation(const std::string& format);
 // Writes <dir>/<name>.<ext> plus side files; returns the main file's path.
 std::string exportModel(Archive& a, const Model& m, const std::string& format, const std::string& dir, const std::string& name,
                         const ExportOptions& o);

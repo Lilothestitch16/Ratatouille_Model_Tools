@@ -272,16 +272,47 @@ static Mat4 mat34(const u8* p) {
     return r;
 }
 
+#include "bonenames.inc"
+
+static Mat4 rigid(Mat4 m) {                         // drop scale and mirroring, keep the position
+    V3 x = normalize(V3{ float(m.m[0][0]), float(m.m[1][0]), float(m.m[2][0]) }), y{ float(m.m[0][1]), float(m.m[1][1]), float(m.m[2][1]) };
+    y = normalize(y - x * dot(x, y));
+    V3 z = cross(x, y);
+    const V3 c[3] = { x, y, z };
+    for (int i = 0; i < 3; i++) { m.m[0][i] = c[i].x; m.m[1][i] = c[i].y; m.m[2][i] = c[i].z; }
+    return m;
+}
+
 std::vector<Bone> Archive::loadSkeleton(u64 id) {
     Span d = data(id);
     need(d.n >= 0x30, "skeleton");
-    u32 n = r16(d.p + 4), par = r32(d.p + 0x10), mats = r32(d.p + 0x18);
+    // byte 1 is 0 in a shorter header without the root-motion channel; its parent table is named one field earlier
+    u32 n = r16(d.p + 4), par = r32(d.p + (d.p[1] ? 0x10 : 0x0C)), mats = r32(d.p + 0x18);
     need(par + n <= d.n && mats + 48ull * n <= d.n, "skeleton tables");
+    std::vector<std::string> names;
+    for (auto& t : BONE_NAMES) if (t.id == id) {
+        for (const char* q = t.names; *q;) { const char* e = strchr(q, ' '); size_t l = e ? size_t(e - q) : strlen(q); names.emplace_back(q, l); q += l + (e != nullptr); }
+        break;
+    }
+    if (names.size() != n) names.clear();
     std::vector<Bone> b;
+    std::vector<u32> broken;
     for (u32 i = 0; i < n; i++) {
         int p = d.p[par + i];
-        b.push_back({ strf("Bone_%03d", i), p < int(i) ? p : -1, mat34(d.p + mats + 48 * i).inverse() });
+        Mat4 inv = mat34(d.p + mats + 48 * i);
+        double big = 0, len = 0;
+        for (int k = 0; k < 12; k++) { double v = fabs(inv.m[k / 4][k % 4]); big = std::max(big, std::isfinite(v) ? v : 1e30); if (k % 4 == 0) len += v * v; }
+        bool bad = big > 1e6 || !(len > 1e-6);
+        if (bad) broken.push_back(i);
+        b.push_back({ names.empty() ? strf("Bone_%03d", i) : names[i], p < int(i) ? p : -1, bad ? Mat4::identity() : rigid(inv.inverse()), bad, inv });
     }
+    for (u32 i : broken) {                          // one joint in the game was saved from uninitialised memory: put it between its children
+        double c[3] = {}; int k = 0;
+        for (auto& q : b) if (q.parent == int(i)) { k++; for (int j = 0; j < 3; j++) c[j] += q.world.m[j][3]; }
+        if (!k && b[i].parent >= 0) { b[i].world = b[b[i].parent].world; continue; }
+        for (int j = 0; j < 3 && k; j++) b[i].world.m[j][3] = c[j] / k;
+    }
+    for (u32 i : broken) b[i].inv = b[i].world.inverse();
     return b;
 }
 
@@ -355,6 +386,7 @@ Material Archive::loadMaterial(u64 id) {
     need(d.n >= 0x18 && e.n >= 0x28, "material");
     Material m;
     m.id = id;
+    m.renderState = r64(d.p + 8);
     u32 ptab = r32(e.p), pcount = e.p[4], n = d.p[0x14];
     need(0x18 + 8ull * n <= d.n, "material parameters");
     for (u32 i = 0; i < n; i++) {
@@ -404,7 +436,22 @@ Model Archive::loadModel(u64 id, int depth) {
         Mat4 l = mat34(d.p + 0x20 + 48 * i);
         world.push_back(p <= i ? world[p] * l : l);
     }
-    if (const Asset* s = find(skel)) if (s->type == T_SKELETON) M.bones = loadSkeleton(skel);
+    if (const Asset* s = find(skel)) if (s->type == T_SKELETON) { M.bones = loadSkeleton(skel); M.skeleton = skel; M.rootTrack = data(skel).p[1] != 0; }
+    const bool tree = depth == 0 && M.bones.empty() && nodes > 0;
+    if (tree) {                                     // level scenery: its node tree stands in for a skeleton
+        std::set<std::string> used{ "Root" };
+        M.nodeTree = true;
+        M.bones.push_back({ "Root", -1, Mat4::identity() });
+        for (u32 i = 0; i < nodes; i++) {
+            std::string n;
+            for (u32 k = 0; k < refs && n.empty(); k++) if (r16(d.p + t + 2 * (2 * rends + nodes + k)) == i + 1) if (const Asset* ra = find(r64(d.p + o + 8 * (geoms + k)))) n = safeName(ra->name);
+            const std::string base = n.empty() ? strf("Node_%03d", int(i + 1)) : n.substr(0, 56);     // Blender allows 63 characters
+            n = base;
+            for (int k = 2; !used.insert(n).second; k++) n = base + strf("_%d", k);
+            u32 p = r16(d.p + t + 2 * (rends + i));
+            M.bones.push_back({ n, p <= i ? int(p) : 0, rigid(world[i + 1]), false, world[i + 1].inverse() });
+        }
+    }
     std::map<u64, int> mats;
     auto addMat = [&](const Material& m) {
         auto it = mats.find(m.id);
@@ -418,10 +465,10 @@ Model Archive::loadModel(u64 id, int depth) {
         const Asset* ga = find(gid);
         if (!ga || (ga->type != T_STATIC && ga->type != T_SKIN)) { M.missing++; continue; }
         GeometryP g = loadGeometry(gid);
-        for (auto& s : g->skin) for (int k = 0; k < 4; k++) if (s.j[k] >= M.bones.size()) s = Geometry::Skin{ { 0, 0, 0, 0 }, { 1, 0, 0, 0 } };
+        if (!tree) for (auto& s : g->skin) for (int k = 0; k < 4; k++) if (s.j[k] >= M.bones.size()) s = Geometry::Skin{ { 0, 0, 0, 0 }, { 1, 0, 0, 0 } };
         auto known = mats.find(g->material);
         int mi = known != mats.end() ? known->second : addMat(loadMaterial(g->material));
-        M.meshes.push_back({ strf("%s_%03d", M.name.c_str(), int(M.meshes.size())), g, mi, world[node < world.size() ? node : 0] });
+        M.meshes.push_back({ strf("%s_%03d", M.name.c_str(), int(M.meshes.size())), g, mi, world[node < world.size() ? node : 0], tree && node < M.bones.size() ? int(node) : -1 });
     }
     for (u32 i = 0; i < refs && depth < 4; i++) {
         u64 rid = r64(d.p + o + 8 * (geoms + i));
@@ -431,7 +478,7 @@ Model Archive::loadModel(u64 id, int depth) {
         Model sub = loadModel(rid, depth + 1);
         for (auto& me : sub.meshes)
             M.meshes.push_back({ strf("%s_%03d", M.name.c_str(), int(M.meshes.size())), me.geo, addMat(sub.materials[me.material]),
-                                 world[node < world.size() ? node : 0] * me.matrix });
+                                 world[node < world.size() ? node : 0] * me.matrix, tree && node < M.bones.size() ? int(node) : -1 });
         M.missing += sub.missing;
     }
     return M;
@@ -552,8 +599,9 @@ Image Archive::loadTexture(u64 id, int face) const {
         if (bpb == 16) bc3a(s, px);
         for (int k = 0; k < 16; k++) put(x * 4 + (k & 3), y * 4 + k / 4, px[k]);
     }
-    size_t mid = 0, low = 0, n = im.rgba.size() / 4;
-    for (size_t k = 0; k < n; k++) { u8 a = im.rgba[k * 4 + 3]; low += a < 16; mid += a >= 16 && a < 240; }
+    size_t mid = 0, low = 0, full = 0, n = im.rgba.size() / 4;
+    for (size_t k = 0; k < n; k++) { u8 a = im.rgba[k * 4 + 3]; low += a < 16; full += a >= 200; mid += a >= 16 && a < 240; }
+    im.clear = full <= n / 500;
     im.alpha = low + mid < n / 500 + 1 ? 0 : mid > n / 8 ? 2 : 1;
     return im;
 }

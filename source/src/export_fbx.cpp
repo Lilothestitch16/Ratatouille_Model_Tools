@@ -1,6 +1,8 @@
 // Minimal FBX 7.4 binary writer.
 #include "export.h"
 
+extern "C" unsigned char* stbi_zlib_compress(unsigned char* data, int size, int* outSize, int quality);     // stb_image_write
+
 namespace {
 struct Node {
     std::string name;
@@ -14,8 +16,20 @@ struct Node {
     Node& B(bool v) { props.i8('C'); props.i8(v); count++; return *this; }
     Node& S(const std::string& v) { props.i8('S'); props.i32(v.size()); props.raw(v.data(), v.size()); count++; return *this; }
     Node& R(const void* p, size_t n) { props.i8('R'); props.i32(n); props.raw(p, n); count++; return *this; }
-    Node& Dv(const std::vector<double>& v) { props.i8('d'); props.i32(v.size()); props.i32(0); props.i32(v.size() * 8); props.raw(v.data(), v.size() * 8); count++; return *this; }
-    Node& Iv(const std::vector<s32>& v) { props.i8('i'); props.i32(v.size()); props.i32(0); props.i32(v.size() * 4); props.raw(v.data(), v.size() * 4); count++; return *this; }
+    Node& array(char t, const void* p, size_t n, size_t size) {
+        props.i8(t); props.i32(n);
+        int packed = 0;
+        u8* z = n * size > 128 ? stbi_zlib_compress((u8*)p, int(n * size), &packed, 5) : nullptr;
+        if (z && size_t(packed) < n * size) { props.i32(1); props.i32(packed); props.raw(z, packed); }
+        else { props.i32(0); props.i32(n * size); props.raw(p, n * size); }
+        free(z);
+        count++;
+        return *this;
+    }
+    Node& Dv(const std::vector<double>& v) { return array('d', v.data(), v.size(), 8); }
+    Node& Iv(const std::vector<s32>& v) { return array('i', v.data(), v.size(), 4); }
+    Node& Lv(const std::vector<long long>& v) { return array('l', v.data(), v.size(), 8); }
+    Node& Fv(const std::vector<float>& v) { return array('f', v.data(), v.size(), 4); }
     Node& add(Node n) { kids.push_back(std::move(n)); return *this; }
     void write(Out& o) const {
         size_t at = o.pos();
@@ -23,7 +37,7 @@ struct Node {
         o.i8(int(name.size())); o.raw(name.data(), name.size());
         o.raw(props.b.data(), props.b.size());
         for (auto& k : kids) k.write(o);
-        if (!kids.empty() || !count) o.zero(13);
+        if (!kids.empty() || !count || name == "AnimationStack" || name == "AnimationLayer") o.zero(13);      // readers insist on the terminator in these two
         o.set32(at, u32(o.pos())); o.set32(at + 4, count); o.set32(at + 8, u32(props.b.size()));
     }
 };
@@ -32,10 +46,11 @@ Node pv(const char* n, const char* t, const char* f, double x, double y, double 
 Node pi(const char* n, int v) { return P(n, "int", "Integer", "").I(v); }
 Node pd(const char* n, double v) { return P(n, "double", "Number", "").D(v); }
 std::string cls(const std::string& n, const char* c) { return n + std::string("\0\1", 2) + c; }
+const long long KTIME = 46186158000LL;                       // ticks per second
 std::vector<double> colMajor(const Mat4& m) { std::vector<double> v; for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) v.push_back(m.m[r][c]); return v; }
 }
 
-void exportFBX(const Scene& s, const std::string& path) {
+void exportFBX(const Scene& s, const std::vector<EAnim>& anims, const std::string& path) {
     static const u8 FILE_ID[16] = { 0x28,0xb3,0x2a,0xeb,0xb6,0x24,0xcc,0xc2,0xbf,0xc8,0xb0,0x2a,0xa9,0x2b,0xfc,0xf1 };
     static const u8 FOOT_ID[16] = { 0xfa,0xbc,0xab,0x09,0xd0,0xc8,0xd4,0x66,0xb1,0x76,0xfb,0x83,0x1c,0xf7,0x26,0x7e };
     static const u8 END_ID[16] = { 0xf8,0x5a,0x8c,0x6a,0xde,0xf5,0xd9,0x7e,0xec,0xe9,0x0c,0xe3,0x75,0x8f,0x29,0x0b };
@@ -54,10 +69,15 @@ void exportFBX(const Scene& s, const std::string& path) {
         Node g("GlobalSettings"), p("Properties70");
         p.add(pi("UpAxis", 1)).add(pi("UpAxisSign", 1)).add(pi("FrontAxis", 2)).add(pi("FrontAxisSign", 1)).add(pi("CoordAxis", 0)).add(pi("CoordAxisSign", 1))
          .add(pi("OriginalUpAxis", 1)).add(pi("OriginalUpAxisSign", 1)).add(pd("UnitScaleFactor", 100)).add(pd("OriginalUnitScaleFactor", 100));
+        if (!anims.empty()) {
+            int longest = 0;
+            for (auto& e : anims) longest = std::max(longest, e.frames - 1);
+            p.add(P("TimeMode", "enum", "", "").I(6)).add(P("TimeSpanStart", "KTime", "Time", "").L(0)).add(P("TimeSpanStop", "KTime", "Time", "").L(KTIME * longest / 30)).add(pd("CustomFrameRate", 30));
+        }
         g.add(Node("Version").I(1000)).add(p);
         top.push_back(g);
         Node d("Documents"), doc("Document");
-        doc.L(1000000).S("Scene").S("Scene").add(Node("Properties70").add(P("SourceObject", "object", "", "")).add(P("ActiveAnimStackName", "KString", "", "").S(""))).add(Node("RootNode").L(0));
+        doc.L(1000000).S("Scene").S("Scene").add(Node("Properties70").add(P("SourceObject", "object", "", "")).add(P("ActiveAnimStackName", "KString", "", "").S(anims.empty() ? "" : anims[0].name))).add(Node("RootNode").L(0));
         d.add(Node("Count").I(1)).add(doc);
         top.push_back(d);
         top.push_back(Node("References"));
@@ -206,14 +226,65 @@ void exportFBX(const Scene& s, const std::string& path) {
         obj.add(pose);
         nPose = 1;
     }
+    // animations: one stack (take) each
+    int nStack = 0, nCNode = 0, nCurve = 0;
+    Node takes("Takes");
+    takes.add(Node("Current").S(anims.empty() ? "" : anims[0].name));
+    for (auto& A : anims) {
+        const long long st = next++, la = next++, stop = llround(double(KTIME) * (A.frames - 1) / A.fps);
+        obj.add(Node("AnimationStack").L(st).S(cls(A.name, "AnimStack")).S("").add(Node("Properties70").add(P("LocalStart", "KTime", "Time", "").L(0)).add(P("LocalStop", "KTime", "Time", "").L(stop))
+            .add(P("ReferenceStart", "KTime", "Time", "").L(0)).add(P("ReferenceStop", "KTime", "Time", "").L(stop))));
+        obj.add(Node("AnimationLayer").L(la).S(cls("BaseLayer", "AnimLayer")).S(""));
+        OO(la, st);
+        nStack++;
+        takes.add(Node("Take").S(A.name).add(Node("FileName").S(A.name + ".tak")).add(Node("LocalTime").L(0).L(stop)).add(Node("ReferenceTime").L(0).L(stop)));
+        std::vector<double> v(A.frames * 3);
+        for (int b = 0; b < A.bones; b++) for (int k = 0; k < 3; k++) {
+            for (int f = 0; f < A.frames; f++) {
+                const AnimKey& e = A.at(f, b);
+                if (k == 1) {
+                    AnimKey bare = e;
+                    for (double& q : bare.s) q = 1;
+                    double r[3], *o = &v[f * 3];
+                    toEuler(bare.matrix(), r);
+                    for (double& q : r) q *= 180 / M_PI;
+                    if (f) {                                // stay close to the last frame: whole turns, or the other way to write the same rotation
+                        const double* l = o - 3;
+                        double alt[3] = { r[0] + 180, 180 - r[1], r[2] + 180 }, d[2] = { 0, 0 };
+                        for (int i = 0; i < 3; i++) { r[i] -= 360 * round((r[i] - l[i]) / 360); alt[i] -= 360 * round((alt[i] - l[i]) / 360); d[0] += fabs(r[i] - l[i]); d[1] += fabs(alt[i] - l[i]); }
+                        if (d[1] < d[0]) memcpy(r, alt, sizeof r);
+                    }
+                    memcpy(o, r, sizeof r);
+                } else for (int i = 0; i < 3; i++) v[f * 3 + i] = k ? e.s[i] : e.t[i];
+            }
+            const char* what = k == 0 ? "Lcl Translation" : k == 1 ? "Lcl Rotation" : "Lcl Scaling";
+            const long long cn = next++;
+            obj.add(Node("AnimationCurveNode").L(cn).S(cls(k == 0 ? "T" : k == 1 ? "R" : "S", "AnimCurveNode")).S("")
+                .add(Node("Properties70").add(P("d|X", "Number", "", "A").D(v[0])).add(P("d|Y", "Number", "", "A").D(v[1])).add(P("d|Z", "Number", "", "A").D(v[2]))));
+            OO(cn, la); OP(cn, boneId[b], what);
+            nCNode++;
+            for (int i = 0; i < 3; i++) {
+                bool still = true;
+                for (int f = 1; f < A.frames; f++) still &= fabs(v[f * 3 + i] - v[i]) < 1e-5;
+                std::vector<long long> t;
+                std::vector<float> y;
+                for (int f = 0; f < A.frames; f++) if (!still || !f || (b == 0 && f == A.frames - 1)) { t.push_back(llround(double(KTIME) * f / A.fps)); y.push_back(float(v[f * 3 + i])); }
+                const long long cu = next++;
+                obj.add(Node("AnimationCurve").L(cu).S(cls("", "AnimCurve")).S("").add(Node("Default").D(v[i])).add(Node("KeyVer").I(4009)).add(Node("KeyTime").Lv(t)).add(Node("KeyValueFloat").Fv(y))
+                    .add(Node("KeyAttrFlags").Iv({ 24836 })).add(Node("KeyAttrDataFloat").Fv({ 0, 0, 9.419963346924634e-30f, 0 })).add(Node("KeyAttrRefCount").Iv({ s32(t.size()) })));      // linear
+                OP(cu, cn, i == 0 ? "d|X" : i == 1 ? "d|Y" : "d|Z");
+                nCurve++;
+            }
+        }
+    }
     Node def("Definitions");
-    def.add(Node("Version").I(100)).add(Node("Count").I(1 + nGeo + nModel + nMat + nTex + nVid + nAttr + nDef + nPose));
-    for (auto& t : std::vector<std::pair<const char*, int>>{ {"GlobalSettings",1},{"NodeAttribute",nAttr},{"Geometry",nGeo},{"Model",nModel},{"Material",nMat},{"Texture",nTex},{"Video",nVid},{"Deformer",nDef},{"Pose",nPose} })
+    def.add(Node("Version").I(100)).add(Node("Count").I(1 + nGeo + nModel + nMat + nTex + nVid + nAttr + nDef + nPose + 2 * nStack + nCNode + nCurve));
+    for (auto& t : std::vector<std::pair<const char*, int>>{ {"GlobalSettings",1},{"NodeAttribute",nAttr},{"Geometry",nGeo},{"Model",nModel},{"Material",nMat},{"Texture",nTex},{"Video",nVid},{"Deformer",nDef},{"Pose",nPose},{"AnimationStack",nStack},{"AnimationLayer",nStack},{"AnimationCurveNode",nCNode},{"AnimationCurve",nCurve} })
         if (t.second) def.add(Node("ObjectType").S(t.first).add(Node("Count").I(t.second)));
     top.push_back(def);
     top.push_back(std::move(obj));
     top.push_back(std::move(con));
-    top.push_back(Node("Takes").add(Node("Current").S("")));
+    top.push_back(std::move(takes));
 
     Out o;
     o.raw("Kaydara FBX Binary  \0\x1a\0", 23);

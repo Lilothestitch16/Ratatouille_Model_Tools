@@ -2,12 +2,13 @@
 
 // Source is Z-up: (x, y, z) -> (x, -z, y)
 static const Mat4 AX = { { { 1,0,0,0 }, { 0,0,-1,0 }, { 0,1,0,0 }, { 0,0,0,1 } } };
-void exportSMD(const Scene& s, const std::string& path) {
+void exportSMD(const Scene& s, const std::vector<EAnim>& anims, const std::string& path) {
     std::string x = "version 1\nnodes\n", ref;
     std::vector<Bone> b = s.bones;
     if (b.empty()) b.push_back({ "root", -1, Mat4::identity() });
     for (auto& k : b) k.world = AX * k.world;
     for (size_t i = 0; i < b.size(); i++) x += strf("%zu \"%s\" %d\n", i, b[i].name.c_str(), b[i].parent);
+    const std::string head = x + "end\nskeleton\n";
     x += "end\nskeleton\ntime 0\n";
     for (size_t i = 0; i < b.size(); i++) {
         Mat4 l = b[i].parent < 0 ? b[i].world : b[b[i].parent].world.inverse() * b[i].world;
@@ -44,5 +45,22 @@ void exportSMD(const Scene& s, const std::string& path) {
     writeFile(stem + "_idle.smd", anim.data(), anim.size());
     std::string qc = "// studiomdl script; convert textures/*.tga to VTF and add one VMT per texture\n$modelname \"ratatouille/" + base + ".mdl\"\n$cdmaterials \"models/ratatouille/" + base +
         "\"\n$body body \"" + base + ".smd\"\n$sequence idle \"" + base + "_idle.smd\" fps 1\n";
+    if (!anims.empty()) makeDirs(stem + "_anims");
+    for (auto& A : anims) {
+        std::string y = head;
+        for (int f = 0; f < A.frames; f++) {
+            y += strf("time %d\n", f);
+            for (int i = 0; i < A.bones; i++) {
+                Mat4 l = A.at(f, i).matrix();
+                if (s.bones[i].parent < 0) l = AX * l;
+                double r[3];
+                toEuler(l, r);
+                y += strf("%d %.6f %.6f %.6f %.6f %.6f %.6f\n", i, l.m[0][3], l.m[1][3], l.m[2][3], r[0], r[1], r[2]);
+            }
+        }
+        y += "end\n";
+        writeFile(stem + "_anims/" + A.name + ".smd", y.data(), y.size());
+        qc += "$sequence \"" + A.name + "\" \"" + base + "_anims/" + A.name + strf(".smd\" fps %g\n", A.fps);
+    }
     writeFile(stem + ".qc", qc.data(), qc.size());
 }

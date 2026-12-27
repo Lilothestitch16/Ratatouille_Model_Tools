@@ -35,7 +35,7 @@ RenderStats renderStats;
 static const char* VS = R"(#version 330 core
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec3 aTan; layout(location=3) in vec4 aUV;
 layout(location=4) in vec4 aCol; layout(location=5) in ivec4 aJ; layout(location=6) in vec4 aW;
-uniform mat4 uModel, uVP; uniform mat3 uNM; uniform int uBone; uniform sampler2D uPal; uniform bool uSkin;
+uniform mat4 uModel, uVP; uniform mat3 uNM; uniform int uBone, uRigid; uniform sampler2D uPal; uniform bool uSkin;
 vec3 posed(vec4 p) {
     if (!uSkin) return p.xyz;
     vec3 o = vec3(0.0);
@@ -46,6 +46,7 @@ out vec3 vP, vN, vT; out vec4 vUV, vC; out float vW;
 void main() {
     vec4 p = uModel * vec4(posed(vec4(aPos, 1.0)), 1.0); vP = p.xyz; vN = uNM * posed(vec4(aNrm, 0.0)); vT = mat3(uModel) * posed(vec4(aTan, 0.0)); vUV = aUV; vC = aCol;
     vW = 0.0; for (int i = 0; i < 4; i++) if (aJ[i] == uBone) vW += aW[i];
+    if (uRigid >= 0) vW = uRigid == uBone ? 1.0 : 0.0;
     gl_Position = uVP * p;
 })";
 static const char* FS = R"(#version 330 core
@@ -181,7 +182,7 @@ GpuTexture* gpuTexture(Archive& a, u64 id) {
         Image im = a.loadTexture(id);
         Bytes f(im.rgba.size());
         for (int y = 0; y < im.h; y++) memcpy(&f[size_t(y) * im.w * 4], &im.rgba[size_t(im.h - 1 - y) * im.w * 4], im.w * 4);
-        t.w = im.w; t.h = im.h; t.alpha = im.alpha;
+        t.w = im.w; t.h = im.h; t.alpha = im.alpha; t.clear = im.clear;
         glGenTextures(1, &t.id); glBindTexture(GL_TEXTURE_2D, t.id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, im.w, im.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, f.data());
@@ -221,14 +222,16 @@ static GpuMesh& gpuMesh(const Geometry& g) {
 }
 
 // ---- camera ----
-V3 Camera::eye() const { return target + V3{ sinf(yaw) * cosf(pitch), sinf(pitch), cosf(yaw) * cosf(pitch) } * dist; }
+V3 Camera::eye() const { return film ? filmEye : target + V3{ sinf(yaw) * cosf(pitch), sinf(pitch), cosf(yaw) * cosf(pitch) } * dist; }
+V3 Camera::forward() const { return film ? filmDir : normalize(target - eye()); }
 void Camera::view(float m[16]) const {
-    V3 f = normalize(target - eye()), s = normalize(cross(f, V3{ 0, 1, 0 })), u = cross(s, f), e = eye();
+    V3 f = forward(), s = normalize(cross(f, film ? filmUp : V3{ 0, 1, 0 })), u = cross(s, f), e = eye();
     float r[16] = { s.x, u.x, -f.x, 0, s.y, u.y, -f.y, 0, s.z, u.z, -f.z, 0, -dot(s, e), -dot(u, e), dot(f, e), 1 };
     memcpy(m, r, sizeof r);
 }
 void Camera::proj(float m[16], float aspect) const {
     float n = std::max(dist * 0.01f, radius * 0.0005f), f = dist * 4 + radius * 40, t = 1 / tanf(0.4f);
+    if (film) { n = 0.1f; f = 4000; t = 1 / tanf(filmFov / 2); }
     float r[16] = { t / aspect, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0 };
     memcpy(m, r, sizeof r);
 }
@@ -390,10 +393,10 @@ static GLenum blendFactor(u32 v) {
     return GL_ONE;
 }
 // Draws every mesh its effect allows; returns which meshes were handled.
-static std::vector<char> drawGame(Archive& a, const Model& m, const std::vector<char>& hidden, const Camera& cam, const RenderOptions& o, const float vp[16], bool blended, std::vector<char> done) {
+static std::vector<char> drawGame(Archive& a, const Model& m, const std::vector<char>& hidden, const Camera& cam, const RenderOptions& o, const std::vector<Mat4>& skin, int highlight, const float vp[16], bool blended, std::vector<char> done) {
     GameFrame F{ vp, cam.eye(), &o };
     std::vector<std::pair<float, size_t>> order;
-    V3 fwd = normalize(cam.target - F.eye);
+    V3 fwd = cam.forward();
     if (done.empty()) done.assign(m.meshes.size(), 0);
     for (size_t i = 0; i < m.meshes.size(); i++) {
         if (i < hidden.size() && hidden[i]) continue;
@@ -409,7 +412,8 @@ static std::vector<char> drawGame(Archive& a, const Model& m, const std::vector<
     }
     std::stable_sort(order.begin(), order.end(), [](const std::pair<float, size_t>& x, const std::pair<float, size_t>& y) { return x.first < y.first; });
     for (auto& q : order) {
-        const MeshInst& mi = m.meshes[q.second];
+        MeshInst mi = m.meshes[q.second];
+        if (mi.bone >= 0 && size_t(mi.bone) < skin.size()) mi.matrix = skin[mi.bone] * mi.matrix;
         const Geometry& g = *mi.geo;
         const Material& mt = m.materials[mi.material];
         const Effect& E = effects[mt.id];
@@ -424,10 +428,11 @@ static std::vector<char> drawGame(Archive& a, const Model& m, const std::vector<
             if (k == 0) { done[q.second] = 1; renderStats.gameMeshes++; }
             auto st = [&](int key, u32 def) { auto s = P.state.find(key); return s == P.state.end() ? def : s->second; };
             pUseProgram(G.p);
-            pUniform1i(U(G.p, "uPal"), 15); pUniform1i(U(G.p, "uSkin"), !g.skin.empty() && !o.pose.empty());
+            pUniform1i(U(G.p, "uPal"), 15); pUniform1i(U(G.p, "uSkin"), !g.skin.empty() && !skin.empty());
             pUniform1f(U(G.p, "uExposure"), o.exposure);
-            if (int(q.second) == o.highlight) pUniform4f(U(G.p, "uTint"), 1, .55f, .1f, .35f); else pUniform4f(U(G.p, "uTint"), 0, 0, 0, 0);
-            float ref = st(0x60, 1) ? float(st(0x64, 0) & 255) : 0;
+            if (int(q.second) == highlight) pUniform4f(U(G.p, "uTint"), 1, .55f, .1f, .35f); else pUniform4f(U(G.p, "uTint"), 0, 0, 0, 0);
+            GpuTexture* dt = gpuTexture(a, mt.diffuse());
+            float ref = dt && dt->clear && !mt.renderState ? 0 : st(0x60, 1) ? float(st(0x64, 0) & 255) : 0;
             pUniform2f(U(G.p, "uAlphaTest"), ref > 0 ? (ref + (st(0x68, 6) == 4 ? .5f : -.5f)) / 255.f : -1.f, 0);
             setConstants(G.vs, "vs", G.p, F, mi, mt, P); setConstants(G.ps, "ps", G.p, F, mi, mt, P);
             bindSamplers(a, G.vs, mt, P, G.p); bindSamplers(a, G.ps, mt, P, G.p);
@@ -461,23 +466,28 @@ static void target(int w, int h) {
     pBindFramebuffer(0x8D40, fboTex); pFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, colTex, 0);
 }
 
-unsigned renderScene(Archive& a, const Model& m, const std::vector<char>& hidden, const Camera& cam, const RenderOptions& o, int w, int h) {
+unsigned renderScene(Archive& a, const Model& m, const std::vector<char>& hidden, const Camera& cam, const RenderOptions& o, int w, int h, const std::vector<SceneItem>& more) {
     target(w, h);
     // resolve textures before binding the framebuffer
     struct Mat { GLuint t[5]; int has, alpha; float spec, strength, bump; };
-    std::vector<Mat> mats;
-    for (auto& mt : m.materials) {
+    struct Item { const Model& m; const std::vector<char>& hidden; const std::vector<Mat4>& skin; bool baked; int highlight; std::vector<Mat> mats; std::vector<float> pal; std::vector<char> done; };
+    static const std::vector<char> none;
+    static const std::vector<Mat4> still;
+    std::vector<Item> items;
+    items.push_back({ m, hidden, o.skin, o.baked, o.highlight, {}, {}, {} });
+    for (auto& e : more) items.push_back({ *e.model, none, e.pose ? e.pose->skin : still, e.baked, -1, {}, {}, {} });
+    for (auto& it : items) for (auto& mt : it.m.materials) {
         Mat x{};
         const u64 ids[5] = { mt.diffuse(), mt.role("normalMap"), mt.role("specularMap"), mt.role("lightMap"), mt.role("brightMap") };
         const int bit[5] = { 1, 2, 4, 128, 16 };
-        for (int k = 0; k < 5; k++) { GpuTexture* t = gpuTexture(a, ids[k]); x.t[k] = t ? t->id : white; if (t) x.has |= bit[k]; if (t && k == 0) x.alpha = t->alpha; }
+        for (int k = 0; k < 5; k++) { GpuTexture* t = gpuTexture(a, ids[k]); x.t[k] = t ? t->id : white; if (t) x.has |= bit[k]; if (t && k == 0) x.alpha = t->clear && !mt.renderState ? 0 : t->alpha; }
         if (!o.normalMap) x.has &= ~2;
         if (!o.specular) x.has &= ~4;
         auto p = mt.params.find("specular"), b = mt.params.find("bumpDepth");
         x.spec = p != mt.params.end() && !p->second.empty() ? std::max(1.f, p->second[0]) : 20;
         x.strength = p != mt.params.end() && p->second.size() > 1 ? std::min(4.f, std::max(0.f, p->second[1])) : 0.5f;
         x.bump = b != mt.params.end() && !b->second.empty() ? b->second[0] : 1;
-        mats.push_back(x);
+        it.mats.push_back(x);
     }
     float view[16], proj[16], vp[16];
     cam.view(view); cam.proj(proj, float(w) / h); mul(proj, view, vp);
@@ -495,24 +505,28 @@ unsigned renderScene(Archive& a, const Model& m, const std::vector<char>& hidden
         pUniformMatrix4fv(U(p, "uModel"), 1, GL_FALSE, f); pUniformMatrix3fv(U(p, "uNM"), 1, GL_FALSE, n);
     };
     // bone matrices: three texels (matrix rows) per bone, bind pose = identity
-    std::vector<float> pal(2048 * 4, 0.f);
-    for (int j = 0; j < 682; j++) {
-        Mat4 M = Mat4::identity();
-        if (size_t(j) < o.pose.size() && size_t(j) < m.bones.size()) M = o.pose[j] * m.bones[j].world.inverse();
-        for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) pal[(j * 3 + r) * 4 + c] = float(M.m[r][c]);
+    for (auto& it : items) {
+        it.pal.assign(2048 * 4, 0.f);
+        for (int j = 0; j < 682; j++) for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) it.pal[(j * 3 + r) * 4 + c] = size_t(j) < it.skin.size() ? float(it.skin[j].m[r][c]) : float(r == c);
     }
-    pActiveTexture_(0x84C0 + 15); glBindTexture(GL_TEXTURE_2D, palette);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2048, 1, GL_RGBA, GL_FLOAT, pal.data());
-    pActiveTexture_(0x84C0);
-    auto skinning = [&](GLuint p, const Geometry& g) { pUniform1i(U(p, "uPal"), 15); pUniform1i(U(p, "uSkin"), !o.pose.empty() && !g.skin.empty()); };
+    auto bones = [&](const Item& it) {
+        pActiveTexture_(0x84C0 + 15); glBindTexture(GL_TEXTURE_2D, palette);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2048, 1, GL_RGBA, GL_FLOAT, it.pal.data());
+        pActiveTexture_(0x84C0);
+    };
+    auto skinning = [&](GLuint p, const Item& it, const Geometry& g) { pUniform1i(U(p, "uPal"), 15); pUniform1i(U(p, "uSkin"), !it.skin.empty() && !g.skin.empty()); };
+    auto placed = [&](const Item& it, const MeshInst& mi) { return mi.bone >= 0 && size_t(mi.bone) < it.skin.size() ? it.skin[mi.bone] * mi.matrix : mi.matrix; };    // rigid parts follow their bone
     const int mode = o.mode == VM_GAME ? VM_MATERIAL : o.mode;
-    std::vector<char> done;
     renderStats = RenderStats();
+    // opaque meshes of every model, then blended ones; whatever has no usable game shader is left to the viewer's material shading
+    for (int pass = 0; pass < 2; pass++) for (auto& it : items) {
+    const Model& m = it.m;
+    const std::vector<char>& hidden = it.hidden;
+    bones(it);
     if (o.mode == VM_GAME) {
-        // draw opaque meshes, then blended ones; whatever has no usable shader is left to the viewer's material shading below
-        done = drawGame(a, m, hidden, cam, o, vp, false, done);
-        done = drawGame(a, m, hidden, cam, o, vp, true, done);
+        it.done = drawGame(a, m, hidden, cam, o, it.skin, it.highlight, vp, pass == 1, it.done);
         glEnable(GL_DEPTH_TEST);
+        if (!pass) continue;                        // only then it is known what is left over
     }
     pUseProgram(progMain);
     pUniformMatrix4fv(U(progMain, "uVP"), 1, GL_FALSE, vp);
@@ -523,14 +537,14 @@ unsigned renderScene(Archive& a, const Model& m, const std::vector<char>& hidden
     for (int k = 0; k < 5; k++) pUniform1i(U(progMain, samp[k]), k);
     if (o.wire) { glEnable(0x8037); glPolygonOffset(1, 1); }
     int lastMat = -1;
-    for (int pass = 0; pass < 2; pass++) {
-        bool blend = pass == 1;
+    for (int part = o.mode == VM_GAME ? 0 : pass; part <= pass; part++) {
+        const bool blend = part == 1;
         if (blend) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE); }
         for (size_t i = 0; i < m.meshes.size(); i++) {
             const MeshInst& mi = m.meshes[i];
             if (i < hidden.size() && hidden[i]) continue;
-            if (i < done.size() && done[i]) continue;
-            const Mat& mt = mats[mi.material];
+            if (i < it.done.size() && it.done[i]) continue;
+            const Mat& mt = it.mats[mi.material];
             bool isBlend = mt.alpha == 2 && mode <= VM_DIFFUSE;
             if (isBlend != blend) continue;
             if (o.cull && !mt.alpha) { glEnable(GL_CULL_FACE); glFrontFace(mi.matrix.det3() < 0 ? GL_CW : GL_CCW); } else glDisable(GL_CULL_FACE);
@@ -538,29 +552,31 @@ unsigned renderScene(Archive& a, const Model& m, const std::vector<char>& hidden
             lastMat = mi.material;
             int has = mt.has;
             bool fur = m.materials[mi.material].isFur();
-            if (!mi.geo->col.empty() && !fur) has |= 8 | (o.baked ? 32 : 0);
-            if (o.baked && (has & 128) && !mi.geo->uv1.empty()) has |= 64;
+            if (!mi.geo->col.empty() && !fur) has |= 8 | (it.baked ? 32 : 0);
+            if (it.baked && (has & 128) && !mi.geo->uv1.empty()) has |= 64;
             if (mi.geo->uv1.empty()) has &= ~(128 | 16);
-            if (!o.baked) has &= ~16;
+            if (!it.baked) has &= ~16;
             pUniform1i(U(progMain, "uHas"), has);
             pUniform1f(U(progMain, "uCut"), mt.alpha == 1 ? 0.5f : 0); pUniform1i(U(progMain, "uBlend"), isBlend);
             pUniform4f(U(progMain, "uSpec"), mt.spec, mt.strength, mt.bump, 0);
-            if (int(i) == o.highlight) pUniform4f(U(progMain, "uTint"), 1, .55f, .1f, .35f); else pUniform4f(U(progMain, "uTint"), 0, 0, 0, 0);
-            matrices(progMain, mi.matrix); skinning(progMain, *mi.geo);
+            if (int(i) == it.highlight) pUniform4f(U(progMain, "uTint"), 1, .55f, .1f, .35f); else pUniform4f(U(progMain, "uTint"), 0, 0, 0, 0);
+            pUniform1i(U(progMain, "uRigid"), mi.bone); matrices(progMain, placed(it, mi)); skinning(progMain, it, *mi.geo);
             GpuMesh& g = gpuMesh(*mi.geo);
             pBindVertexArray(g.vao);
             glDrawElements(GL_TRIANGLES, g.n, GL_UNSIGNED_INT, nullptr);
         }
     }
-    glDepthMask(GL_TRUE); glDisable(GL_CULL_FACE); glDisable(0x8037);
+    glDepthMask(GL_TRUE); glDisable(GL_CULL_FACE); glDisable(0x8037); glDisable(GL_BLEND);
     pActiveTexture_(0x84C0);
+    }
+    bones(items[0]);
     auto overlay = [&](GLuint p, float r, float g, float b, float al, auto draw) {
         pUseProgram(p);
         pUniformMatrix4fv(U(p, "uVP"), 1, GL_FALSE, vp); pUniform4f(U(p, "uTint"), r, g, b, al);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         for (size_t i = 0; i < m.meshes.size(); i++) {
             if (i < hidden.size() && hidden[i]) continue;
-            matrices(p, m.meshes[i].matrix); skinning(p, *m.meshes[i].geo);
+            matrices(p, placed(items[0], m.meshes[i])); skinning(p, items[0], *m.meshes[i].geo);
             GpuMesh& gm = gpuMesh(*m.meshes[i].geo);
             pBindVertexArray(gm.vao);
             draw(gm);

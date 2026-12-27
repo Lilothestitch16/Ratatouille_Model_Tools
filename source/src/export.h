@@ -30,6 +30,15 @@ struct Scene {
     Mat4 local(int i) const { return bones[i].parent < 0 ? bones[i].world : bones[bones[i].parent].world.inverse() * bones[i].world; }
 };
 
+struct AnimKey { double t[3] = { 0, 0, 0 }, q[4] = { 0, 0, 0, 1 }, s[3] = { 1, 1, 1 }; Mat4 matrix() const; };      // relative to the parent
+struct EAnim {
+    std::string name;
+    float fps = 30;
+    int frames = 0, bones = 0;
+    std::vector<AnimKey> key;                               // [frame * bones + bone]
+    const AnimKey& at(int f, int b) const { return key[size_t(f) * bones + b]; }
+    bool still(int bone, int what) const;                   // 0 position, 1 rotation, 2 scale: does not change
+};
 struct Out {                                                // little- or big-endian byte sink
     Bytes b;
     bool be = false;
@@ -50,9 +59,11 @@ Scene buildScene(Archive& a, const Model& m, const ExportOptions& o);
 void applyGameShaders(Archive& a, const Model& m, Scene& s, const std::string& dir);
 void saveTextures(const Scene& s, const std::string& dir, bool tga);
 
-void exportGLTF(const Scene&, const std::string& path, bool binary);
-void exportDAE(const Scene&, const std::string& path);
-void exportFBX(const Scene&, const std::string& path);
-void exportSMD(const Scene&, const std::string& path);
+EAnim bakeClip(const Clip& c, const Model& m, const ExportOptions& o, bool noScale);
+std::vector<EAnim> buildAnims(const Archive& a, const Model& m, const ExportOptions& o, bool noScale);
+void exportGLTF(const Scene&, const std::vector<EAnim>&, const std::string& path, bool binary);
+void exportDAE(const Scene&, const EAnim* anim, const std::string& path, const std::string& texDir);
+void exportFBX(const Scene&, const std::vector<EAnim>&, const std::string& path);
+void exportSMD(const Scene&, const std::vector<EAnim>&, const std::string& path);
 void exportPMX(const Scene&, const std::string& path);
 void exportBRRES(Archive& a, const Scene&, const std::string& path);
